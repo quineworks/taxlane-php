@@ -153,3 +153,27 @@ test('collectCovered: an uncovered owner/repo#NNN mention with no keyword or mar
   assert.deepEqual(crossRepoOf(closing), []);
   assert.deepEqual(crossRepoOf(marker), []);
 });
+
+// platform#4785: a trailing comma/`and`-separated list of #N after a
+// non-closing marker must be associated with that marker the same way a
+// list already is after a closing keyword (REF_LIST is shared by both
+// patterns) — not just a single `#NNN`.
+
+test('collectCovered: NON_CLOSING_MARKER covers a comma-separated list "Related to #1, #2, #3"', () => {
+  const result = collectCovered('Related to #1, #2, #3', NON_CLOSING_MARKER);
+  assert.deepEqual(sameRepoOf(result), [1, 2, 3]);
+});
+
+test('collectCovered: NON_CLOSING_MARKER covers an `and`-joined list "Refs #1, #2 and #3"', () => {
+  const result = collectCovered('Refs #1, #2 and #3', NON_CLOSING_MARKER);
+  assert.deepEqual(sameRepoOf(result), [1, 2, 3]);
+});
+
+test('end-to-end: a PR body with "Related to #4649, #3744, #3640, #3360, #3356" leaves nothing uncovered (platform#4785 repro)', () => {
+  const text = 'agent-operator is a real, actively-applied label (Related to #4649, #3744, #3640, #3360, #3356), and label-enforcer.yml flags it.';
+  const candidates = extractCandidateNumbers(text, 'platform');
+  const closing = collectCovered(text, CLOSING_KEYWORD);
+  const marker = collectCovered(text, NON_CLOSING_MARKER);
+  const uncovered = [...candidates.sameRepo].filter((n) => !closing.sameRepo.has(n) && !marker.sameRepo.has(n));
+  assert.deepEqual(uncovered, []);
+});

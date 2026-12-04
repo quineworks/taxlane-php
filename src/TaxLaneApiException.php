@@ -11,8 +11,12 @@ namespace TaxLane;
  * (docs/product/developer-api-php-sdk.md). Reuses RuntimeException's own
  * getMessage()/getCode() rather than inventing custom accessors: getMessage()
  * is the API's `error` string, getCode() is the HTTP status.
+ *
+ * Not `final` so TaxLaneRateLimitException can extend it (docs/product/
+ * php-sdk-exception-hierarchy-and-timeouts.md) -- every existing
+ * `catch (TaxLaneApiException $e)` call site still catches a 429 unchanged.
  */
-final class TaxLaneApiException extends \RuntimeException
+class TaxLaneApiException extends \RuntimeException implements TaxLaneException
 {
     private ?int $retryAfter;
 

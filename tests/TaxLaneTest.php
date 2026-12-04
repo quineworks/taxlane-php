@@ -8,6 +8,9 @@ use PHPUnit\Framework\TestCase;
 use TaxLane\CurlStub;
 use TaxLane\TaxLane;
 use TaxLane\TaxLaneApiException;
+use TaxLane\TaxLaneConnectionException;
+use TaxLane\TaxLaneException;
+use TaxLane\TaxLaneRateLimitException;
 
 final class TaxLaneTest extends TestCase
 {
@@ -186,6 +189,74 @@ final class TaxLaneTest extends TestCase
         }
     }
 
+    public function testThrowsTaxLaneRateLimitExceptionSpecificallyOnA429Response(): void
+    {
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), ['Retry-After' => '1']);
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneRateLimitException to be thrown.');
+        } catch (TaxLaneRateLimitException $exception) {
+            $this->assertSame(429, $exception->getCode());
+            $this->assertSame(1, $exception->getRetryAfter());
+        }
+    }
+
+    public function testA400ResponseThrowsTheBaseApiExceptionNotTheRateLimitSubtype(): void
+    {
+        CurlStub::respond(400, json_encode(['error' => 'grossAnnualIncome is required and must be a number']));
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertNotInstanceOf(TaxLaneRateLimitException::class, $exception);
+        }
+    }
+
+    public function testACurlFailureThrowsTaxLaneConnectionExceptionSpecifically(): void
+    {
+        CurlStub::fail('Could not resolve host: api.taxlane.ng');
+
+        $this->expectException(TaxLaneConnectionException::class);
+        $this->expectExceptionMessage('Could not resolve host: api.taxlane.ng');
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+    }
+
+    public function testASingleCatchTaxLaneExceptionBlockCatchesBothTheRateLimitAndConnectionFailureCases(): void
+    {
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), ['Retry-After' => '1']);
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected a TaxLaneException to be thrown.');
+        } catch (TaxLaneException $exception) {
+            $this->assertInstanceOf(TaxLaneRateLimitException::class, $exception);
+        }
+
+        CurlStub::reset();
+
+        CurlStub::fail('Could not resolve host: api.taxlane.ng');
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected a TaxLaneException to be thrown.');
+        } catch (TaxLaneException $exception) {
+            $this->assertInstanceOf(TaxLaneConnectionException::class, $exception);
+        }
+    }
+
+    public function testSetsAConnectAndReadTimeoutOnEveryRequest(): void
+    {
+        CurlStub::respond(200, '{}');
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $options = CurlStub::options();
+        $this->assertNotNull($options);
+        $this->assertSame(5, $options[\CURLOPT_CONNECTTIMEOUT]);
+        $this->assertSame(30, $options[\CURLOPT_TIMEOUT]);
+    }
+
     public function testBaseUrlOverridesTheProductionDefault(): void
     {
         CurlStub::respond(200, '{}');
@@ -207,6 +278,8 @@ final class TaxLaneTest extends TestCase
 
     public function testANetworkFailureThrowsTheUnderlyingTransportErrorNotSwallowed(): void
     {
+        // Still passes via the bare \RuntimeException catch type --
+        // TaxLaneConnectionException extends it -- backward-compat check.
         CurlStub::fail('Could not resolve host: api.taxlane.ng');
 
         $this->expectException(\RuntimeException::class);

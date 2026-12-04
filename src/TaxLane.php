@@ -320,10 +320,12 @@ final class TaxLane
     }
 
     /**
-     * No retries/timeout/auth -- the API has none of those to work around
-     * (see the spec's "Explicit non-goals"). A network/DNS failure throws
-     * curl's own error, uncaught here, rather than being swallowed or
-     * wrapped.
+     * No retries/auth -- the API has none of those to work around (see the
+     * spec's "Explicit non-goals"). A connect/read timeout is hardcoded
+     * below (docs/product/php-sdk-exception-hierarchy-and-timeouts.md) --
+     * no public config surface, same posture as the rest of this SDK. A
+     * network/DNS/TLS failure throws TaxLaneConnectionException, wrapping
+     * curl's own error rather than swallowing it.
      *
      * @param array<string, mixed> $body
      * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
@@ -347,6 +349,13 @@ final class TaxLane
             \CURLOPT_POSTFIELDS => $json,
             \CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
             \CURLOPT_RETURNTRANSFER => true,
+            // Generous enough that a slow but healthy response never trips
+            // it (this API's calculators are pure, synchronous, sub-second
+            // server-side work), tight enough that a stalled connection
+            // fails fast instead of hanging the calling process forever --
+            // curl's own default is no timeout at all.
+            \CURLOPT_CONNECTTIMEOUT => 5,
+            \CURLOPT_TIMEOUT => 30,
             // Captured over CURLOPT_HEADER + CURLINFO_HEADER_SIZE splitting
             // since curl invokes this once per header line regardless of
             // casing on the wire -- lowercase the name here so lookups
@@ -365,7 +374,7 @@ final class TaxLane
         if ($responseBody === false) {
             $error = curl_error($ch);
             curl_close($ch);
-            throw new \RuntimeException("TaxLane request failed: {$error}");
+            throw new TaxLaneConnectionException("TaxLane request failed: {$error}");
         }
 
         $status = (int) curl_getinfo($ch, \CURLINFO_HTTP_CODE);
@@ -381,7 +390,9 @@ final class TaxLane
             // Only the Lambda's own 429 sets this (`Retry-After: 1`, see
             // PR#1886) -- every other non-200 response has no such header.
             $retryAfter = isset($responseHeaders['retry-after']) ? (int) $responseHeaders['retry-after'] : null;
-            throw new TaxLaneApiException($message, $status, $retryAfter);
+            throw $status === 429
+                ? new TaxLaneRateLimitException($message, $status, $retryAfter)
+                : new TaxLaneApiException($message, $status, $retryAfter);
         }
 
         // The three X-RateLimit-* headers are always present, on every

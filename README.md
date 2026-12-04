@@ -295,6 +295,48 @@ a `getMessage()` describing the offending field. See the full
 field-by-field reference at [taxlane.ng/developers](https://taxlane.ng/developers)
 or the [OpenAPI spec](https://taxlane.ng/openapi.json).
 
+Every exception this SDK throws implements the `TaxLane\TaxLaneException`
+marker interface, so a single `catch (TaxLaneException $e)` catches
+anything the SDK itself threw, API or network:
+
+- `TaxLane\TaxLaneApiException` — any non-200 API response. `getCode()` is
+  the HTTP status, `getMessage()` is the API's `error` string.
+- `TaxLane\TaxLaneRateLimitException` — a `TaxLaneApiException` subtype,
+  thrown specifically on a `429`. Catch this instead of checking
+  `getCode() === 429` when you want to special-case rate limiting:
+
+  ```php
+  use TaxLane\TaxLane;
+  use TaxLane\TaxLaneApiException;
+  use TaxLane\TaxLaneRateLimitException;
+
+  try {
+      TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+  } catch (TaxLaneRateLimitException $e) {
+      sleep($e->getRetryAfter() ?? 1);
+  } catch (TaxLaneApiException $e) {
+      echo $e->getCode() . ' ' . $e->getMessage();
+  }
+  ```
+
+- `TaxLane\TaxLaneConnectionException` — a `\RuntimeException` subtype,
+  thrown instead of the API exceptions above when the request never got a
+  response at all (DNS/TLS/connection failure, or the request timed out —
+  see [Timeouts](#timeouts)).
+
+Existing code that catches `TaxLaneApiException` or the bare
+`\RuntimeException` keeps working unchanged — both new types are subtypes
+of what was already thrown, not a replacement for it.
+
+## Timeouts
+
+Every request has a 5-second connect timeout and a 30-second total
+timeout, hardcoded — generous enough that a slow but healthy response
+never trips it, tight enough that a stalled connection fails fast instead
+of hanging the calling process forever. Not configurable; this SDK has no
+constructor/config surface (see [Install](#install)), and curl's own
+default is no timeout at all.
+
 ## Rate limits
 
 Every response's `rateLimit` key (`['limit' => int, 'remaining' => int,
@@ -302,20 +344,8 @@ Every response's `rateLimit` key (`['limit' => int, 'remaining' => int,
 `X-RateLimit-Remaining`/`X-RateLimit-Reset` headers — present on every
 successful and `4xx` response. On a `429`, `TaxLaneApiException::
 getRetryAfter()` returns the number of seconds to wait before retrying,
-parsed from the `Retry-After` header:
-
-```php
-use TaxLane\TaxLane;
-use TaxLane\TaxLaneApiException;
-
-try {
-    TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
-} catch (TaxLaneApiException $e) {
-    if ($e->getCode() === 429 && $e->getRetryAfter() !== null) {
-        sleep($e->getRetryAfter());
-    }
-}
-```
+parsed from the `Retry-After` header — see the `TaxLaneRateLimitException`
+example in [Errors](#errors) above for the recommended way to catch it.
 
 ## Limits
 

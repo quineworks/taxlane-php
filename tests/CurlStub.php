@@ -31,6 +31,8 @@ final class CurlStub
     private static ?array $request = null;
     /** @var callable|null */
     private static $headerFunction = null;
+    /** @var array<int, mixed>|null the exact options last passed to curl_setopt_array() */
+    private static ?array $options = null;
 
     /**
      * @param array<string, string> $headers defaults to the three
@@ -70,6 +72,23 @@ final class CurlStub
         self::$error = null;
         self::$request = null;
         self::$headerFunction = null;
+        self::$options = null;
+    }
+
+    /**
+     * @return array<int, mixed>|null the exact options last passed to
+     *     curl_setopt_array() -- e.g. CURLOPT_CONNECTTIMEOUT/CURLOPT_TIMEOUT
+     *     regression coverage.
+     */
+    public static function options(): ?array
+    {
+        return self::$options;
+    }
+
+    /** @internal used by the curl_* stub functions below */
+    public static function recordOptions(array $options): void
+    {
+        self::$options = $options;
     }
 
     /** @internal used by the curl_* stub functions below */
@@ -112,6 +131,7 @@ function curl_init(string $url)
 /** @param array<int, mixed> $options */
 function curl_setopt_array($ch, array $options): bool
 {
+    CurlStub::recordOptions($options);
     $request = CurlStub::request();
     if ($request !== null && array_key_exists(\CURLOPT_POSTFIELDS, $options)) {
         CurlStub::recordRequest($request['url'], (string) $options[\CURLOPT_POSTFIELDS]);

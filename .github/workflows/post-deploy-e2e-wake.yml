@@ -7,7 +7,7 @@
 # Mirrors qa-fixtures-wake.yml (platform#2339) and its Terraform grant
 # (infra/qa_fixtures_wake.tf) verbatim in structure: same
 # workflow_run -> DynamoDB dedupe-claim -> `aws sqs send-message` pattern,
-# same role, same table, same queue, same TaxLane skip-list. The one
+# same role, same table, same queue. The one
 # required difference, per #4157's own explicit constraint: a *new* dedupe
 # key prefix (post-deploy-e2e-wake-run-*, infra/post_deploy_e2e_wake.tf)
 # rather than reusing qa-fixtures-wake-run-* -- these two workflows dedupe
@@ -46,15 +46,10 @@ permissions:
 
 jobs:
   wake:
-    # TaxLane dev freeze (CEO directive 2026-11-10, platform#3590/#3592):
-    # same skip-list qa-fixtures-wake.yml already carries. This file is
-    # synced byte-identical to every product repo by
-    # sync-governance-workflows.yml, so the skip list lives here rather
-    # than per-repo. To lift the freeze once the CEO signals a resume,
-    # drop this clause from the `if:` below.
+    # TaxLane dev freeze (CEO directive 2026-11-10, platform#3590/#3592)
+    # lifted 2026-12-04 (platform#4913) -- skip-list removed.
     if: |
-      github.event.workflow_run.conclusion == 'failure' &&
-      !contains(fromJSON('["quineworks/tax-lane", "quineworks/taxlane-wp", "quineworks/taxlane-php"]'), github.repository)
+      github.event.workflow_run.conclusion == 'failure'
     runs-on: ondemand-x86_64
     steps:
       - uses: aws-actions/configure-aws-credentials@v4

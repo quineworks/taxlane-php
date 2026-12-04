@@ -120,9 +120,13 @@ final class TaxLaneRateLimitException extends TaxLaneApiException
 }
 ```
 
-`TaxLaneApiException` itself gains `implements TaxLaneException` (no
-other change) so both subtypes and the existing base type share the same
-marker.
+`TaxLaneApiException` itself gains `implements TaxLaneException` **and
+must drop its current `final` keyword** — `final class TaxLaneApiException
+extends \RuntimeException` becomes `class TaxLaneApiException extends
+\RuntimeException implements TaxLaneException`. Dropping `final` is
+required, not optional: `TaxLaneRateLimitException extends
+TaxLaneApiException` above is a fatal error otherwise (PHP does not allow
+extending a `final` class). No other change to `TaxLaneApiException`.
 
 **Backward compatibility is exact**: every existing `catch
 (TaxLaneApiException $e)` still catches a 429 (it's a subclass); every

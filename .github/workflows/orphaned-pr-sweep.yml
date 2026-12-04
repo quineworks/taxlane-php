@@ -81,6 +81,19 @@
 # `workflow_dispatch` inputs below default to today's real thresholds
 # (20min / 10min) and exist only so this logic can be exercised live via a
 # manual dispatch without waiting out the real clock.
+#
+# platform#4890: `verdict_exists_for_sha` originally compared `labeled_at`
+# only against the head commit's committer date, which assumed the only way
+# to address a Request-changes verdict is a new commit. A fix made purely by
+# editing the PR body/title (e.g. adding a closing-keyword marker) leaves the
+# SHA unchanged, so that comparison wrongly kept concluding the stale verdict
+# still covered the PR forever -- clearing `review-outstanding`/
+# `changes-requested` handling with no re-dispatch and no further event able
+# to self-heal it (PR#4872's repro). Fixed by also folding in the latest
+# completed github-actions check-suite time for that SHA: an edit that
+# retriggers checks like `closing-keyword-check` moves that timestamp even
+# though the SHA doesn't change, so it's now treated as activity after the
+# verdict too.
 name: orphaned-pr-sweep
 
 on:
@@ -195,6 +208,19 @@ jobs:
           # function alone could key on. Merge verdicts need no check here
           # at all: a merged PR is closed and never reaches this open-PRs
           # loop.
+          # platform#4890: a Request-changes verdict can also be addressed by
+          # editing the PR body/title alone (e.g. adding a closing-keyword
+          # marker to fix `closing-keyword-check`) -- no new commit, so the
+          # head SHA's committer date never moves past `labeled_at` and the
+          # check below would wrongly keep concluding the stale verdict still
+          # covers the current state forever. A body/title edit retriggers
+          # checks like `closing-keyword-check` for the *same* SHA though, so
+          # their check-suite completion time does move. Folding the latest
+          # completed github-actions check-suite time into "activity after
+          # the verdict" catches that case without touching the verdict
+          # mechanism itself or relying on PR comments/`updatedAt` (platform#4300
+          # already found both of those unreliable -- shared-account comments
+          # and `updatedAt` are bumped by routine activity that isn't a fix).
           verdict_exists_for_sha() {
             local sha="$1" labels="$2"
 
@@ -202,14 +228,29 @@ jobs:
               return 1
             fi
 
-            local commit_date labeled_at
+            local commit_date labeled_at latest_check_date
             commit_date=$(gh api "repos/${REPO}/commits/${sha}" --jq '.commit.committer.date' 2>/dev/null)
             labeled_at=$(gh api "repos/${REPO}/issues/${NUMBER}/timeline" --paginate \
               --jq '[.[] | select(.event == "labeled" and .label.name == "changes-requested")] | last | .created_at' 2>/dev/null)
             if [[ -z "$commit_date" || -z "$labeled_at" || "$labeled_at" == "null" ]]; then
               return 1
             fi
-            if (( $(date -u -d "$labeled_at" +%s) > $(date -u -d "$commit_date" +%s) )); then
+
+            latest_check_date=$(gh api "repos/${REPO}/commits/${sha}/check-suites" --paginate \
+              --jq '[.check_suites[]? | select(.app.slug == "github-actions" and .status == "completed") | .updated_at] | max // empty' 2>/dev/null)
+
+            local commit_epoch latest_activity_epoch
+            commit_epoch=$(date -u -d "$commit_date" +%s)
+            latest_activity_epoch=$commit_epoch
+            if [[ -n "$latest_check_date" ]]; then
+              local check_epoch
+              check_epoch=$(date -u -d "$latest_check_date" +%s)
+              if (( check_epoch > latest_activity_epoch )); then
+                latest_activity_epoch=$check_epoch
+              fi
+            fi
+
+            if (( $(date -u -d "$labeled_at" +%s) > latest_activity_epoch )); then
               return 0
             fi
             return 1

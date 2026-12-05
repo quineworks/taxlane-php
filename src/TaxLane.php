@@ -308,7 +308,7 @@ final class TaxLane
      * accepted a nested request body.
      *
      * @param array{
-     *     assessableProfit: int|float,
+     *     assessableProfit?: int|float,
      *     broughtForwardLossRelief?: int|float,
      *     broughtForwardUnclaimedCapitalAllowance?: int|float,
      *     capitalAllowances?: array<string, array{qualifyingExpenditure?: int|float, broughtForwardWrittenDownValue?: int|float}>

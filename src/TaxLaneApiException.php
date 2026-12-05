@@ -22,6 +22,9 @@ class TaxLaneApiException extends \RuntimeException implements TaxLaneException
     /** @var array{limit: int, remaining: int, reset: int}|null */
     private ?array $rateLimit;
 
+    /**
+     * @param array{limit: int, remaining: int, reset: int}|null $rateLimit
+     */
     public function __construct(
         string $message,
         int $code,

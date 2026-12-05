@@ -1,0 +1,119 @@
+# platform#4907 (CEO standing rule, 2026-12-04, permanent): a ticket whose
+# work has fully merged must never stay open — tethra#284 sat open ~19h
+# after its linked PRs merged (2026-12-03/04), only closed via a manual
+# follow-up job (incident job 15ab48a2-196c-49ee-8a81-13f03d6eb67b).
+#
+# `issue-close-enforcer.yml` (#522) is the event-driven half of this: it
+# fires on a single PR's merge, scans *that PR's own* title/body for
+# closing-keyword references, and routes to a `cto` triage job rather than
+# auto-closing (a PR can legitimately be partial progress, so a
+# human-shaped judgment call confirms before anything closes). That design
+# has a structural gap this workflow exists to close: an issue whose *all*
+# linked PRs have merged but no single merge's own text ever triggered the
+# scan (e.g. the PR merged before this check existed, or the triggering
+# event was lost the same way tax-lane#2802 lost a PR's `opened` event), or
+# where the triage job itself stalls.
+#
+# This is a separate, scheduled (time-based, not event-driven) sweep: every
+# run, over every open issue in this repo, find the ones whose
+# closing-keyword-linked PRs (GraphQL `CrossReferencedEvent` for
+# candidate-discovery, same closing-keyword text detection
+# `closing-keyword-check.yml`/`issue-close-enforcer.yml` already use for
+# the actual "is this really a closing reference" call — see
+# `scripts/merged-issue-sweep.cjs`'s `decideIssueClose()`) have *all*
+# merged, and close them directly — no `cto` triage hop needed for this
+# case, since there's no partial-progress ambiguity left once everything
+# referencing the issue has landed. A `tracking-parent-hold`-labeled issue
+# is skipped: that's tracking-parent-auto-closer.yml's (#561) own closing
+# decision to make, with its own deliberate hold escape hatch.
+#
+# Cadence: every 20 minutes, comfortably inside the "within the hour"
+# bar #4907 sets, with margin for a transient failure to retry on the next
+# tick — same cost-conscious reasoning as orphaned-pr-sweep.yml's 15-minute
+# interval for a similarly rare, low-volume sweep.
+#
+# Propagated to every product repo by sync-governance-workflows.yml +
+# bootstrap-product-repo.sh (not denylisted — this needs to run in every
+# repo with open issues, platform included, same shape as
+# orphaned-pr-sweep.yml/tracking-parent-auto-closer.yml themselves), so
+# this covers the whole fleet, not just platform.
+#
+# Needs the cross-repo `github_token` PAT (not the plain per-run
+# `github.token`, which GitHub Actions scopes to only the repo this
+# workflow runs in): a candidate PR can live in a different repo than the
+# issue it closing-references (`owner/repo#NNN` syntax), and GraphQL would
+# silently omit or fail to resolve that cross-repo `source` field under a
+# token with no read access to it — same gap platform#4294/#4301 fixed in
+# tracking-parent-auto-closer.yml, applied here from the start.
+#
+# If an issue is found closeable but can't actually be closed (API failure
+# after retries), that's alerted via a `cto` triage job enqueue — same
+# escalation shape as #522's own retry-exhausted `::error::` pattern — so
+# nothing is silently skipped (#4907 item 4).
+name: merged-issue-sweep
+
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: merged-issue-sweep-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    runs-on: ondemand-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Fetch cross-repo GitHub token
+        # Reads the `github_token` field from the field-scoped secrets
+        # broker (platform#2276) — see this workflow's header comment for
+        # why the plain `github.token` can't reliably see a cross-repo
+        # candidate PR.
+        run: |
+          BROKER_RESPONSE=$(curl -fsS \
+            --aws-sigv4 "aws:amz:us-east-1:execute-api" \
+            --user "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" \
+            -H "x-amz-security-token: ${AWS_SESSION_TOKEN}" \
+            "https://r4c8q4snw0.execute-api.us-east-1.amazonaws.com/secret?field=github_token")
+          GITHUB_PAT=$(jq -r '.value' <<<"$BROKER_RESPONSE")
+          echo "::add-mask::${GITHUB_PAT}"
+          echo "GH_TOKEN=${GITHUB_PAT}" >> "$GITHUB_ENV"
+
+      - name: Sweep open issues for fully-merged linked PRs
+        id: sweep
+        env:
+          REPO: ${{ github.repository }}
+        run: node scripts/merged-issue-sweep-run.cjs
+
+      - name: Enqueue cto triage job for anything found closeable but not closed
+        if: always() && steps.sweep.outputs.failed_b64 != ''
+        env:
+          FAILED_B64: ${{ steps.sweep.outputs.failed_b64 }}
+          REPO: ${{ github.repository }}
+        run: |
+          FAILED=$(base64 -d <<<"$FAILED_B64")
+          if [[ "$FAILED" == "[]" ]]; then
+            echo "No closeable-but-unclosed issues this run — nothing to escalate." >&2
+            exit 0
+          fi
+          SUMMARY=$(jq -r '[.[] | "#\(.number) (linked: \(.prList))"] | join(", ")' <<<"$FAILED")
+          BODY=$(jq -n \
+            --arg ctx "merged-issue-sweep.yml found issue(s) in ${REPO} with every closing-keyword-linked PR merged, but could not close them after retries (API failure) — platform#4907 item 4: ${SUMMARY}. Close each by hand (comment linking the merged PR(s)) and confirm why the automated close failed." \
+            '{role: "cto", context: $ctx, chat_id: "1952896608,5209713934", depth: 0}')
+          aws sqs send-message \
+            --queue-url https://sqs.us-east-1.amazonaws.com/324568509417/quineworks-work \
+            --message-body "$BODY"

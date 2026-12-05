@@ -102,6 +102,7 @@ jobs:
           'use strict';
           const { execFileSync } = require('child_process');
           const { decideBypass, decideRemediation } = require(process.env.GITHUB_WORKSPACE + '/scripts/tracking-parent-hold-guard.cjs');
+          const { fetchAllSubIssues, fetchExpectedTotal } = require(process.env.GITHUB_WORKSPACE + '/scripts/sub-issues-utils.cjs');
 
           const REPO = process.env.REPO;
           const ISSUE_NUMBER = process.env.ISSUE_NUMBER;
@@ -125,40 +126,6 @@ jobs:
               page += 1;
             }
             return events;
-          }
-
-          function fetchAllSubIssues(ownerRepo, number) {
-            const issues = [];
-            let page = 1;
-            for (;;) {
-              const out = execFileSync('gh', [
-                'api',
-                `repos/${ownerRepo}/issues/${number}/sub_issues`,
-                '-X', 'GET',
-                '-f', 'per_page=100',
-                '-f', `page=${page}`,
-              ], { encoding: 'utf8' });
-              const batch = JSON.parse(out);
-              issues.push(...batch);
-              if (batch.length < 100) break;
-              page += 1;
-            }
-            return issues;
-          }
-
-          function fetchExpectedTotal(ownerRepo, number) {
-            const [owner, repo] = ownerRepo.split('/');
-            const query = 'query($owner:String!,$repo:String!,$number:Int!){ ' +
-              'repository(owner:$owner,name:$repo){ issue(number:$number){ ' +
-              'subIssuesSummary { total } } } }';
-            const out = execFileSync('gh', [
-              'api', 'graphql',
-              '-f', `query=${query}`,
-              '-f', `owner=${owner}`,
-              '-f', `repo=${repo}`,
-              '-F', `number=${number}`,
-            ], { encoding: 'utf8' });
-            return JSON.parse(out).data.repository.issue.subIssuesSummary.total;
           }
 
           // platform#4605: the target issue can be deleted after closing

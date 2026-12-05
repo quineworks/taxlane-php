@@ -39,6 +39,14 @@ final class TaxLane
     // sdk/src/client.ts's and sdk-python's own comment).
     public const API_BASE_URL = 'https://api.taxlane.ng';
 
+    // Sent as the User-Agent below -- bumped automatically by
+    // sdk-php-auto-tag.yml as part of the commit it tags (tax-lane#3495
+    // review), so this always matches the tag a consumer actually
+    // installed. Needed here, unlike the JS/Python SDKs: ext-curl sends no
+    // User-Agent at all by default, where fetch/urllib both already send a
+    // non-blank one.
+    public const VERSION = '0.1.11';
+
     private function __construct()
     {
         // Static-only facade -- no instance state, see class docblock.
@@ -349,6 +357,7 @@ final class TaxLane
             \CURLOPT_POSTFIELDS => $json,
             \CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
             \CURLOPT_RETURNTRANSFER => true,
+            \CURLOPT_USERAGENT => 'quineworks-taxlane-php/' . self::VERSION . ' PHP/' . \PHP_VERSION,
             // Generous enough that a slow but healthy response never trips
             // it (this API's calculators are pure, synchronous, sub-second
             // server-side work), tight enough that a stalled connection

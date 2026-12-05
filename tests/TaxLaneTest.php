@@ -257,6 +257,20 @@ final class TaxLaneTest extends TestCase
         $this->assertSame(30, $options[\CURLOPT_TIMEOUT]);
     }
 
+    public function testSendsADefaultUserAgentOnEveryRequest(): void
+    {
+        CurlStub::respond(200, '{}');
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $options = CurlStub::options();
+        $this->assertNotNull($options);
+        $this->assertSame(
+            'quineworks-taxlane-php/' . TaxLane::VERSION . ' PHP/' . \PHP_VERSION,
+            $options[\CURLOPT_USERAGENT],
+        );
+    }
+
     public function testBaseUrlOverridesTheProductionDefault(): void
     {
         CurlStub::respond(200, '{}');

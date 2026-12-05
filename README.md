@@ -337,6 +337,12 @@ of hanging the calling process forever. Not configurable; this SDK has no
 constructor/config surface (see [Install](#install)), and curl's own
 default is no timeout at all.
 
+## User-Agent
+
+Every request sends `User-Agent: quineworks-taxlane-php/<version>
+PHP/<php-version>` (e.g. `quineworks-taxlane-php/0.1.11 PHP/8.3.1`) — not
+configurable.
+
 ## Rate limits
 
 Every response's `rateLimit` key (`['limit' => int, 'remaining' => int,

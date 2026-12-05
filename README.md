@@ -25,6 +25,25 @@ TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000])['data'];
 - **No API key, no account, no rate-limit tiers to configure** — the API
   itself has none.
 
+**Typed constants.** Six methods take request fields with a fixed set of
+valid string values (e.g. `calculateVat`'s `mode`). Each of those fields
+now also accepts a case from the matching `TaxLane\Enums\*` backed enum,
+for IDE autocomplete and typo-proofing — the raw string this SDK has
+always accepted still works unchanged, so this is purely additive:
+
+```php
+use TaxLane\TaxLane;
+use TaxLane\Enums\VatMode;
+
+// New: IDE-autocompleted, typo-proof.
+TaxLane::calculateVat(['amount' => 100_000, 'mode' => VatMode::Inclusive]);
+
+// Still works, unchanged: the raw string this SDK has always accepted.
+TaxLane::calculateVat(['amount' => 100_000, 'mode' => 'inclusive']);
+```
+
+See [`src/Enums/`](src/Enums/) for the full enum list.
+
 Every method returns `['data' => ..., 'rateLimit' => ...]` — `data` is the
 parsed JSON response as a plain associative array, not a generated class/DTO
 (see [Response shape](#response-shape) below for why), and `rateLimit` is

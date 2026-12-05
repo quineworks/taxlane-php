@@ -19,11 +19,18 @@ namespace TaxLane;
 class TaxLaneApiException extends \RuntimeException implements TaxLaneException
 {
     private ?int $retryAfter;
+    /** @var array{limit: int, remaining: int, reset: int}|null */
+    private ?array $rateLimit;
 
-    public function __construct(string $message, int $code, ?int $retryAfter = null)
-    {
+    public function __construct(
+        string $message,
+        int $code,
+        ?int $retryAfter = null,
+        ?array $rateLimit = null
+    ) {
         parent::__construct($message, $code);
         $this->retryAfter = $retryAfter;
+        $this->rateLimit = $rateLimit;
     }
 
     /**
@@ -34,5 +41,19 @@ class TaxLaneApiException extends \RuntimeException implements TaxLaneException
     public function getRetryAfter(): ?int
     {
         return $this->retryAfter;
+    }
+
+    /**
+     * The same {limit, remaining, reset} shape a successful call's
+     * `rateLimit` key carries, parsed off this same error response's
+     * X-RateLimit-* headers -- null only if the API ever sends a non-200
+     * response without them (hasn't happened per tax-lane#1884, kept
+     * nullable defensively rather than asserting it can't).
+     *
+     * @return array{limit: int, remaining: int, reset: int}|null
+     */
+    public function getRateLimit(): ?array
+    {
+        return $this->rateLimit;
     }
 }

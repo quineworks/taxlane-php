@@ -313,11 +313,17 @@ anything the SDK itself threw, API or network:
   try {
       TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
   } catch (TaxLaneRateLimitException $e) {
+      $e->getRateLimit(); // ['limit' => 50, 'remaining' => 0, 'reset' => 1757750400]
       sleep($e->getRetryAfter() ?? 1);
   } catch (TaxLaneApiException $e) {
       echo $e->getCode() . ' ' . $e->getMessage();
   }
   ```
+
+  Every `TaxLaneApiException` (including the 429 subtype) exposes
+  `getRateLimit()`, the same `{limit, remaining, reset}` shape a
+  successful call's `rateLimit` key carries, parsed off that same error
+  response — not just `getRetryAfter()`.
 
 - `TaxLane\TaxLaneConnectionException` — a `\RuntimeException` subtype,
   thrown instead of the API exceptions above when the request never got a
@@ -348,10 +354,13 @@ configurable.
 Every response's `rateLimit` key (`['limit' => int, 'remaining' => int,
 'reset' => int]`) is parsed from that response's `X-RateLimit-Limit`/
 `X-RateLimit-Remaining`/`X-RateLimit-Reset` headers — present on every
-successful and `4xx` response. On a `429`, `TaxLaneApiException::
-getRetryAfter()` returns the number of seconds to wait before retrying,
-parsed from the `Retry-After` header — see the `TaxLaneRateLimitException`
-example in [Errors](#errors) above for the recommended way to catch it.
+successful and `4xx` response. On an error, that same shape is available
+via `TaxLaneApiException::getRateLimit()` — not just on a successful
+call's `rateLimit` key. On a `429`, `TaxLaneApiException::
+getRetryAfter()` additionally returns the number of seconds to wait
+before retrying, parsed from the `Retry-After` header — see the
+`TaxLaneRateLimitException` example in [Errors](#errors) above for the
+recommended way to catch it.
 
 ## Limits
 

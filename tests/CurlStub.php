@@ -35,21 +35,25 @@ final class CurlStub
     private static ?array $options = null;
 
     /**
-     * @param array<string, string> $headers defaults to the three
+     * @param array<string, string|null> $headers defaults to the three
      *     X-RateLimit-* headers always present in production (tax-lane#1884)
      *     so tests not exercising rate-limit parsing don't have to set them;
-     *     pass an override to test parsing itself.
+     *     pass an override to test parsing itself, or `null` for one of the
+     *     three default keys to omit it entirely (simulating a response that
+     *     never sent it), rather than merging in an empty string.
      */
     public static function respond(int $status, string $body, array $headers = []): void
     {
+        $merged = array_merge([
+            'X-RateLimit-Limit' => '50',
+            'X-RateLimit-Remaining' => '49',
+            'X-RateLimit-Reset' => '1757750400',
+        ], $headers);
+
         self::$response = [
             'status' => $status,
             'body' => $body,
-            'headers' => array_merge([
-                'X-RateLimit-Limit' => '50',
-                'X-RateLimit-Remaining' => '49',
-                'X-RateLimit-Reset' => '1757750400',
-            ], $headers),
+            'headers' => array_filter($merged, static fn ($value): bool => $value !== null),
         ];
         self::$error = null;
     }

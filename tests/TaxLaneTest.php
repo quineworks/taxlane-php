@@ -189,6 +189,72 @@ final class TaxLaneTest extends TestCase
         }
     }
 
+    public function testPopulatesGetRateLimitOnA429ResponseAlongsideTheUnchangedRetryAfter(): void
+    {
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), [
+            'Retry-After' => '1',
+            'X-RateLimit-Limit' => '50',
+            'X-RateLimit-Remaining' => '0',
+            'X-RateLimit-Reset' => '1757750400',
+        ]);
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneRateLimitException to be thrown.');
+        } catch (TaxLaneRateLimitException $exception) {
+            $this->assertSame(['limit' => 50, 'remaining' => 0, 'reset' => 1_757_750_400], $exception->getRateLimit());
+            $this->assertSame(1, $exception->getRetryAfter());
+        }
+    }
+
+    public function testPopulatesGetRateLimitOnAPlainFourHundredResponseNotJustOnA429(): void
+    {
+        CurlStub::respond(400, json_encode(['error' => 'grossAnnualIncome is required and must be a number']), [
+            'X-RateLimit-Limit' => '50',
+            'X-RateLimit-Remaining' => '49',
+            'X-RateLimit-Reset' => '1757750400',
+        ]);
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertSame(['limit' => 50, 'remaining' => 49, 'reset' => 1_757_750_400], $exception->getRateLimit());
+        }
+    }
+
+    public function testGetRateLimitIsNullWhenTheHeadersAreMissingFromAnErrorResponse(): void
+    {
+        CurlStub::respond(400, json_encode(['error' => 'grossAnnualIncome is required and must be a number']), [
+            'X-RateLimit-Limit' => null,
+            'X-RateLimit-Remaining' => null,
+            'X-RateLimit-Reset' => null,
+        ]);
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertNull($exception->getRateLimit());
+        }
+    }
+
+    public function testAFailedCallsGetRateLimitMatchesASuccessfulCallsRateLimitKeyOnTheSameStubbedHeaders(): void
+    {
+        CurlStub::respond(200, '{}');
+        $successResponse = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        CurlStub::reset();
+        CurlStub::respond(400, json_encode(['error' => 'grossAnnualIncome is required and must be a number']));
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertSame($successResponse['rateLimit'], $exception->getRateLimit());
+        }
+    }
+
     public function testThrowsTaxLaneRateLimitExceptionSpecificallyOnA429Response(): void
     {
         CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), ['Retry-After' => '1']);

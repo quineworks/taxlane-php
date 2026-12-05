@@ -399,9 +399,21 @@ final class TaxLane
             // Only the Lambda's own 429 sets this (`Retry-After: 1`, see
             // PR#1886) -- every other non-200 response has no such header.
             $retryAfter = isset($responseHeaders['retry-after']) ? (int) $responseHeaders['retry-after'] : null;
+            // Guarded (rather than asserted always-present, like the 200
+            // branch below) so a hypothetical non-200 response missing the
+            // header -- e.g. a raw Gateway-level error that never reaches
+            // the Lambda -- degrades to getRateLimit() === null instead of
+            // a type error on a missing array key.
+            $rateLimit = isset($responseHeaders['x-ratelimit-limit'])
+                ? [
+                    'limit' => (int) $responseHeaders['x-ratelimit-limit'],
+                    'remaining' => (int) $responseHeaders['x-ratelimit-remaining'],
+                    'reset' => (int) $responseHeaders['x-ratelimit-reset'],
+                ]
+                : null;
             throw $status === 429
-                ? new TaxLaneRateLimitException($message, $status, $retryAfter)
-                : new TaxLaneApiException($message, $status, $retryAfter);
+                ? new TaxLaneRateLimitException($message, $status, $retryAfter, $rateLimit)
+                : new TaxLaneApiException($message, $status, $retryAfter, $rateLimit);
         }
 
         // The three X-RateLimit-* headers are always present, on every

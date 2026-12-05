@@ -91,7 +91,8 @@ final class TaxLane
      * 7.5% rate.
      *
      * @param array<string, mixed> $input `amount`, `mode`
-     *     ("exclusive"|"inclusive"), `zeroRated`.
+     *     (`TaxLane\Enums\VatMode`, or the raw string
+     *     "exclusive"|"inclusive"), `zeroRated`.
      * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
      *     `data` has `net`, `vat`, `gross`.
      * @throws TaxLaneApiException on a non-200 response.
@@ -123,7 +124,9 @@ final class TaxLane
      * expenditure.
      *
      * @param array<string, mixed> $input `turnover`, `allowableExpenses`,
-     *     `qualifyingCapitalExpenditure`, `capitalAllowanceAssetClass`.
+     *     `qualifyingCapitalExpenditure`, `capitalAllowanceAssetClass`
+     *     (`TaxLane\Enums\CapitalAllowanceAssetClass`, or the equivalent
+     *     raw string).
      * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
      *     `data` has `turnover`, `allowableExpenses`, `capitalAllowance`,
      *     `taxableProfit`, `taxOwed`, `effectiveRate`.
@@ -157,8 +160,10 @@ final class TaxLane
      * `mode` to "gross" if `amount` is the invoice figure, or "net" if
      * `amount` is the figure the payee should receive after withholding.
      *
-     * @param array<string, mixed> $input `transactionType`, `amount`,
-     *     `mode` ("gross"|"net").
+     * @param array<string, mixed> $input `transactionType`
+     *     (`TaxLane\Enums\WhtTransactionType`, or the equivalent raw
+     *     string), `amount`, `mode` (`TaxLane\Enums\WhtAmountMode`, or
+     *     the raw string "gross"|"net").
      * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
      *     `data` has `transactionType`, `mode`, `amount`, `rate`, `gross`,
      *     `withheld`, `net`.
@@ -196,11 +201,15 @@ final class TaxLane
      * field is optional and only applies to its matching
      * `assetType`/`taxpayerType`.
      *
-     * @param array<string, mixed> $input `taxpayerType`, `assetType`,
-     *     `disposalProceeds`, `costBase`, `isPrincipalPrivateResidence`,
+     * @param array<string, mixed> $input `taxpayerType`
+     *     (`TaxLane\Enums\CgtTaxpayerType`, or the equivalent raw
+     *     string), `assetType` (`TaxLane\Enums\CgtAssetType`, or the
+     *     equivalent raw string), `disposalProceeds`, `costBase`,
+     *     `isPrincipalPrivateResidence`,
      *     `isFullyReinvestedInNigerianShares`,
-     *     `isRegulatedSecuritiesLendingTransfer`, `digitalAssetCategory`,
-     *     `otherAnnualTaxableIncome`, `isSmallCompany`.
+     *     `isRegulatedSecuritiesLendingTransfer`, `digitalAssetCategory`
+     *     (`TaxLane\Enums\DigitalAssetCategory`, or the equivalent raw
+     *     string), `otherAnnualTaxableIncome`, `isSmallCompany`.
      * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
      *     `data` has `chargeableGain`, `exempt`, `exemptReason` (only when
      *     exempt), `cgtLiability`, and `vaWithholdingEstimate` (digital
@@ -215,7 +224,9 @@ final class TaxLane
     /**
      * Calculates Stamp Duty exactly the way POST /v1/stamp-duty does.
      *
-     * @param array<string, mixed> $input `instrumentType`, `amount`.
+     * @param array<string, mixed> $input `instrumentType`
+     *     (`TaxLane\Enums\StampDutyInstrumentType`, or the equivalent
+     *     raw string), `amount`.
      * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
      *     `data` has `instrumentType`, `amount`, `rate` (null for the two
      *     fixed-fee instrument types), `duty`, `exempt`.
@@ -232,7 +243,8 @@ final class TaxLane
      * default) if you already have a combined CIF value in `fob`.
      *
      * @param array<string, mixed> $input `fob`, `freight`, `insurance`,
-     *     `band`, `customDutyRatePercent`.
+     *     `band` (`TaxLane\Enums\ImportDutyBand`, or the equivalent raw
+     *     string), `customDutyRatePercent`.
      * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
      *     `data` has `fob`, `freight`, `insurance`, `cif`, `band`,
      *     `dutyRate`, `duty`, `surcharge`, `etls`, `fcs`, `vat`,

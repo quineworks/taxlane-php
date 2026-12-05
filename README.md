@@ -31,6 +31,11 @@ now also accepts a case from the matching `TaxLane\Enums\*` backed enum,
 for IDE autocomplete and typo-proofing — the raw string this SDK has
 always accepted still works unchanged, so this is purely additive:
 
+Requires PHP 8.1+ (backed enums are a PHP 8.1 language feature) — this
+package's own floor stays PHP 8.0, so if you're on 8.0 keep using the raw
+string form shown below the example; everything else in this SDK works
+unchanged on 8.0.
+
 ```php
 use TaxLane\TaxLane;
 use TaxLane\Enums\VatMode;

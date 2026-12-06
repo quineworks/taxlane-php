@@ -10,6 +10,7 @@ use TaxLane\TaxLane;
 use TaxLane\TaxLaneApiException;
 use TaxLane\TaxLaneConnectionException;
 use TaxLane\TaxLaneException;
+use TaxLane\TaxLaneFakeNotConfiguredException;
 use TaxLane\TaxLaneRateLimitException;
 
 final class TaxLaneTest extends TestCase
@@ -17,6 +18,7 @@ final class TaxLaneTest extends TestCase
     protected function tearDown(): void
     {
         CurlStub::reset();
+        TaxLane::resetFake();
     }
 
     /**
@@ -531,5 +533,120 @@ final class TaxLaneTest extends TestCase
             $this->assertSame('assessableProfit is required and must be a number', $exception->getMessage());
             $this->assertSame(400, $exception->getCode());
         }
+    }
+
+    public function testFakeReturnsTheConfiguredDataWithASynthesizedRateLimitAndMakesNoNetworkCall(): void
+    {
+        TaxLane::fake(['calculatePaye' => ['payeTax' => 1]]);
+
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame(['payeTax' => 1], $response['data']);
+        $this->assertSame(50, $response['rateLimit']['limit']);
+        $this->assertSame(49, $response['rateLimit']['remaining']);
+        $this->assertGreaterThanOrEqual(time(), $response['rateLimit']['reset']);
+        // Regression proof that no network call -- real or stubbed-curl --
+        // happened at all.
+        $this->assertNull(CurlStub::request());
+    }
+
+    public function testFakeUsesTheFullDataAndRateLimitShapeVerbatimWhenBothKeysArePresent(): void
+    {
+        TaxLane::fake([
+            'calculatePaye' => [
+                'data' => ['payeTax' => 1],
+                'rateLimit' => ['limit' => 10, 'remaining' => 0, 'reset' => 1_000],
+            ],
+        ]);
+
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame(
+            ['data' => ['payeTax' => 1], 'rateLimit' => ['limit' => 10, 'remaining' => 0, 'reset' => 1_000]],
+            $response,
+        );
+    }
+
+    public function testFakeErrorThrowsTheBaseApiExceptionForANonFourTwentyNineStatus(): void
+    {
+        TaxLane::fake(['calculateVat' => TaxLane::fakeError(400, 'amount is required')]);
+
+        try {
+            TaxLane::calculateVat(['amount' => 100_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertNotInstanceOf(TaxLaneRateLimitException::class, $exception);
+            $this->assertSame(400, $exception->getCode());
+            $this->assertSame('amount is required', $exception->getMessage());
+        }
+    }
+
+    public function testFakeErrorThrowsTheRateLimitSubtypeForA429AndDoesNotRetry(): void
+    {
+        TaxLane::fake(['calculateWht' => TaxLane::fakeError(429, 'Too Many Requests', retryAfter: 2)]);
+
+        try {
+            TaxLane::calculateWht(['transactionType' => 'professionalFees', 'amount' => 1_000_000, 'mode' => 'gross']);
+            $this->fail('Expected TaxLaneRateLimitException to be thrown.');
+        } catch (TaxLaneRateLimitException $exception) {
+            $this->assertSame(2, $exception->getRetryAfter());
+        }
+
+        // Fake mode bypasses post()'s retry loop entirely -- a single
+        // throw, not two attempts.
+        $this->assertSame([], CurlStub::usleepCalls());
+    }
+
+    public function testFakeThrowsFakeNotConfiguredForAMethodMissingFromTheResponsesMap(): void
+    {
+        TaxLane::fake(['calculatePaye' => ['payeTax' => 1]]);
+
+        try {
+            TaxLane::calculateVat(['amount' => 100_000]);
+            $this->fail('Expected TaxLaneFakeNotConfiguredException to be thrown.');
+        } catch (TaxLaneFakeNotConfiguredException $exception) {
+            $this->assertStringContainsString('calculateVat', $exception->getMessage());
+            // Still catchable as any other SDK-thrown failure.
+            $this->assertInstanceOf(TaxLaneException::class, $exception);
+        }
+    }
+
+    public function testFakeRecordsEveryCallInOrderWithItsExactInput(): void
+    {
+        TaxLane::fake(['calculatePaye' => ['payeTax' => 1]]);
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+        TaxLane::calculatePaye(['grossAnnualIncome' => 900_000]);
+
+        $calls = TaxLane::recorded();
+        $this->assertCount(2, $calls);
+        $this->assertSame('calculatePaye', $calls[0]['method']);
+        $this->assertSame(['grossAnnualIncome' => 6_000_000], $calls[0]['input']);
+        $this->assertSame('calculatePaye', $calls[1]['method']);
+        $this->assertSame(['grossAnnualIncome' => 900_000], $calls[1]['input']);
+    }
+
+    public function testResetFakeRestoresTheRealNetworkPathAndClearsRecorded(): void
+    {
+        TaxLane::fake(['calculatePaye' => ['payeTax' => 1]]);
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        TaxLane::resetFake();
+        $this->assertSame([], TaxLane::recorded());
+
+        CurlStub::respond(200, json_encode(['payeTax' => 870_000]));
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertNotNull(CurlStub::request());
+        $this->assertSame(['payeTax' => 870_000], $response['data']);
+    }
+
+    public function testFakeWithAnEmptyArrayThrowsFakeNotConfiguredForAnyCall(): void
+    {
+        TaxLane::fake();
+
+        $this->expectException(TaxLaneFakeNotConfiguredException::class);
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
     }
 }

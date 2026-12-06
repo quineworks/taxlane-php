@@ -347,6 +347,140 @@ final class TaxLane
     // cURL timeouts below.
     private const MAX_RETRY_WAIT_SECONDS = 5;
 
+    // Built once from the 14 existing self::post($path, ...) call sites
+    // above -- lets resolveFake() translate the internal REST path back to
+    // the public method name a fake()'d consumer actually called, without
+    // threading a method name through every one of those 14 call sites
+    // (docs/product/php-sdk-test-fake-mode.md).
+    private const METHOD_BY_PATH = [
+        '/v1/paye' => 'calculatePaye',
+        '/v1/payroll/batch' => 'calculatePayrollBatch',
+        '/v1/vat' => 'calculateVat',
+        '/v1/presumptive' => 'calculatePresumptive',
+        '/v1/direct-assessment' => 'calculateDirectAssessment',
+        '/v1/cit' => 'calculateCit',
+        '/v1/wht' => 'calculateWht',
+        '/v1/employer-cost' => 'calculateEmployerCost',
+        '/v1/cgt' => 'calculateCgt',
+        '/v1/stamp-duty' => 'calculateStampDuty',
+        '/v1/import-duty' => 'calculateImportDuty',
+        '/v1/nhf-contribution' => 'calculateNhfContribution',
+        '/v1/pension-contribution' => 'calculatePensionContribution',
+        '/v1/capital-allowances' => 'calculateCapitalAllowances',
+    ];
+
+    /** @var array<string, array<string, mixed>|FakeErrorResponse>|null null means fake mode is off */
+    private static ?array $fakeResponses = null;
+
+    /** @var list<array{method: string, input: array<string, mixed>}> */
+    private static array $recorded = [];
+
+    /**
+     * Turns on fake mode: every subsequent call to any `calculate*()`
+     * method below returns a canned response (or throws, per fakeError())
+     * instead of making a real network call, until resetFake() is called.
+     * $responses is keyed by the public method name a consumer actually
+     * calls (`calculatePaye`, not `/v1/paye`) -- see README.md's "Testing"
+     * section for the full write-up and docs/product/
+     * php-sdk-test-fake-mode.md for the spec this implements.
+     *
+     * A method call with no matching key in $responses throws
+     * TaxLaneFakeNotConfiguredException rather than silently falling
+     * through to the real network -- a half-configured fake that quietly
+     * lets *some* calls reach production is a worse footgun than a hard
+     * failure.
+     *
+     * @param array<string, array<string, mixed>|FakeErrorResponse> $responses
+     */
+    public static function fake(array $responses = []): void
+    {
+        self::$fakeResponses = $responses;
+        self::$recorded = [];
+    }
+
+    /**
+     * Turns fake mode back off -- every subsequent call hits the real
+     * network again, today's unchanged behavior -- and clears recorded().
+     * Call this in your test suite's tearDown()/afterEach, the same
+     * convention tests/CurlStub::reset() already documents for itself.
+     */
+    public static function resetFake(): void
+    {
+        self::$fakeResponses = null;
+        self::$recorded = [];
+    }
+
+    /**
+     * Every call made since the last fake()/resetFake(), in order --
+     * populated in fake mode only, so this never also logs real network
+     * calls. Lets a consumer assert what their own code sent without
+     * needing a mock framework.
+     *
+     * @return list<array{method: string, input: array<string, mixed>}>
+     */
+    public static function recorded(): array
+    {
+        return self::$recorded;
+    }
+
+    /**
+     * A factory for use as a value inside fake()'s $responses map, in
+     * place of a plain array, to make that method throw instead of
+     * return. $status === 429 throws TaxLaneRateLimitException; anything
+     * else throws the base TaxLaneApiException -- exactly the exception
+     * type a consumer's own code would see from the real API. The
+     * returned object is opaque: construct it only via this factory and
+     * pass it straight into fake(), never inspect it directly.
+     */
+    public static function fakeError(int $status, string $message, ?int $retryAfter = null): object
+    {
+        return new FakeErrorResponse($status, $message, $retryAfter);
+    }
+
+    /**
+     * Looks up self::METHOD_BY_PATH[$path], records
+     * ['method' => ..., 'input' => $body] into $recorded, then returns the
+     * canned success shape or throws per the mapped value. $baseUrl is
+     * ignored by the caller below -- a faked call never touches any URL,
+     * local or production, so there's nothing for it to do with it.
+     *
+     * @param array<string, mixed> $body
+     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     */
+    private static function resolveFake(string $path, array $body): array
+    {
+        $method = self::METHOD_BY_PATH[$path];
+        self::$recorded[] = ['method' => $method, 'input' => $body];
+
+        if (!array_key_exists($method, self::$fakeResponses)) {
+            throw new TaxLaneFakeNotConfiguredException(
+                "TaxLane::fake() has no response configured for \"{$method}\"."
+            );
+        }
+
+        $response = self::$fakeResponses[$method];
+
+        if ($response instanceof FakeErrorResponse) {
+            throw $response->status === 429
+                ? new TaxLaneRateLimitException($response->message, $response->status, $response->retryAfter)
+                : new TaxLaneApiException($response->message, $response->status, $response->retryAfter);
+        }
+
+        // A plain array becomes `data` with a synthesized `rateLimit`,
+        // unless it already has both a `data` and a `rateLimit` key, in
+        // which case that full shape is used verbatim (for the rare test
+        // that cares about a specific `remaining`/`reset` value).
+        if (array_key_exists('data', $response) && array_key_exists('rateLimit', $response)) {
+            /** @var array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}} $response */
+            return $response;
+        }
+
+        return [
+            'data' => $response,
+            'rateLimit' => ['limit' => 50, 'remaining' => 49, 'reset' => time() + 60],
+        ];
+    }
+
     /**
      * No auth, no configurable retry/backoff -- the API has no auth to
      * work around and this SDK has no config surface (see the spec's
@@ -361,11 +495,18 @@ final class TaxLane
      * other status, or a TaxLaneConnectionException, still throws
      * immediately, unchanged.
      *
+     * In fake mode (TaxLane::fake()), bypasses this retry loop -- and the
+     * real network -- entirely; see resolveFake().
+     *
      * @param array<string, mixed> $body
      * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
      */
     private static function post(string $path, array $body, ?string $baseUrl): array
     {
+        if (self::$fakeResponses !== null) {
+            return self::resolveFake($path, $body);
+        }
+
         $attempt = 0;
         while (true) {
             try {
@@ -473,5 +614,20 @@ final class TaxLane
                 'reset' => (int) $responseHeaders['x-ratelimit-reset'],
             ],
         ];
+    }
+}
+
+/**
+ * Opaque value object returned by TaxLane::fakeError() and consumed only by
+ * TaxLane::resolveFake() -- construct it only via that factory, never
+ * directly, and never inspect its properties from outside this file.
+ */
+final class FakeErrorResponse
+{
+    public function __construct(
+        public int $status,
+        public string $message,
+        public ?int $retryAfter,
+    ) {
     }
 }

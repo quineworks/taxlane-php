@@ -399,6 +399,56 @@ before retrying — if the second attempt is also rate-limited,
 `TaxLaneRateLimitException` is thrown as before. Any other error status
 (including a `5xx`) still throws on the first attempt, unchanged.
 
+## Testing
+
+Every endpoint here is a real network call with no way to point it at
+anything but a live server — `TaxLane::fake()` lets your own test suite
+exercise code that calls this SDK without hitting the network, the
+network's rate limit, or production itself.
+
+```php
+use TaxLane\TaxLane;
+
+TaxLane::fake([
+    'calculatePaye' => ['taxableIncome' => 5_760_000, 'payeTax' => 826_800, 'annualTax' => 826_800, 'monthlyTax' => 68_900],
+    'calculateVat' => TaxLane::fakeError(400, 'amount is required'),
+]);
+
+TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000])['data'];
+// ['taxableIncome' => 5760000, 'payeTax' => 826800, 'annualTax' => 826800, 'monthlyTax' => 68900]
+// -- no network call made.
+```
+
+`fake(array $responses = [])` turns on fake mode, keyed by the public
+method name you call (`calculatePaye`, not `/v1/paye`) — a plain array
+value becomes that call's `data`, with `rateLimit` synthesized as
+`['limit' => 50, 'remaining' => 49, 'reset' => time() + 60]` unless the
+array already has both a `data` and a `rateLimit` key, in which case that
+full shape is used verbatim. `TaxLane::fakeError(int $status, string
+$message, ?int $retryAfter = null)` is a small factory you use as a map
+value in place of a plain array to make that method throw instead of
+return — `$status === 429` throws `TaxLaneRateLimitException`; anything
+else throws the base `TaxLaneApiException`, exactly the exception type
+your code would see from the real API. A method call with no matching key
+in `$responses` throws `TaxLane\TaxLaneFakeNotConfiguredException` (a
+`TaxLaneException`) naming the missing method, rather than silently
+falling through to a real network call.
+
+`resetFake()` turns fake mode back off (every subsequent call hits the
+real network again) and clears recorded calls — call this in your test
+suite's `tearDown()`/`afterEach`. `recorded()` returns every call made
+since the last `fake()`/`resetFake()`, in order, as `['method' => string,
+'input' => array]`, letting you assert what your own code sent without a
+mock framework:
+
+```php
+TaxLane::fake(['calculatePaye' => ['payeTax' => 826_800]]);
+$payslip->generate(); // calls TaxLane::calculatePaye() internally
+$calls = TaxLane::recorded();
+$calls[0]['method']; // 'calculatePaye'
+$calls[0]['input']['grossAnnualIncome']; // 6000000
+```
+
 ## Distribution
 
 Published to [Packagist](https://packagist.org/packages/quineworks/taxlane)

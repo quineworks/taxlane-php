@@ -372,7 +372,9 @@ anything the SDK itself threw, API or network:
 - `TaxLane\TaxLaneConnectionException` — a `\RuntimeException` subtype,
   thrown instead of the API exceptions above when the request never got a
   response at all (DNS/TLS/connection failure, or the request timed out —
-  see [Timeouts](#timeouts)).
+  see [Timeouts](#timeouts)). A `5xx` or connection failure is retried up
+  to twice automatically before this exception is thrown — see
+  [Limits](#limits).
 
 Existing code that catches `TaxLaneApiException` or the bare
 `\RuntimeException` keeps working unchanged — both new types are subtypes
@@ -414,8 +416,13 @@ available for everyone. Every calculator endpoint is a pure, side-effect-free
 calculation, so this SDK automatically retries once on a `429`, waiting
 however long the response's `Retry-After` header says (capped at 5 seconds)
 before retrying — if the second attempt is also rate-limited,
-`TaxLaneRateLimitException` is thrown as before. Any other error status
-(including a `5xx`) still throws on the first attempt, unchanged.
+`TaxLaneRateLimitException` is thrown as before. A `5xx` response or a
+dropped connection (DNS/TLS/timeout failure) is retried up to twice more,
+with a short capped-random backoff between attempts — if every attempt
+fails, `TaxLaneApiException` or `TaxLaneConnectionException` is thrown as
+before. A plain `4xx` other than `429` still throws on the first attempt,
+unchanged — a request-shape error produces the identical result on every
+retry.
 
 ## Testing
 

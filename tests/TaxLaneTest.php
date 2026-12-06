@@ -327,27 +327,31 @@ final class TaxLaneTest extends TestCase
         $this->assertSame([5_000_000], CurlStub::usleepCalls());
     }
 
-    public function testA429FollowedByA500ThrowsTheFiveHundredImmediatelyWithoutARetryAfterThat(): void
+    public function testA429FollowedByA500RetriesBothPerTheirOwnIndependentBudgets(): void
     {
+        // The 429 retries once per the existing rate-limit budget; the 500
+        // that follows then retries per this spec's separate transient
+        // budget instead of being thrown immediately -- proving the two
+        // retry dimensions compose rather than share a counter. The final
+        // (third) queued response is what the call ultimately returns.
         CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), ['Retry-After' => '1']);
         CurlStub::respond(500, json_encode(['error' => 'Internal Server Error']));
+        CurlStub::respond(200, json_encode(['payeTax' => 123]));
 
-        try {
-            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
-            $this->fail('Expected TaxLaneApiException to be thrown.');
-        } catch (TaxLaneApiException $exception) {
-            $this->assertNotInstanceOf(TaxLaneRateLimitException::class, $exception);
-            $this->assertSame(500, $exception->getCode());
-        }
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
 
-        // The loop only special-cases TaxLaneRateLimitException -- the 500
-        // propagates straight out of the first retry attempt, no second one.
-        $this->assertSame([1_000_000], CurlStub::usleepCalls());
+        $this->assertSame(['payeTax' => 123], $response['data']);
+        $this->assertCount(2, CurlStub::usleepCalls());
+        $this->assertSame(1_000_000, CurlStub::usleepCalls()[0]);
+        $this->assertGreaterThanOrEqual(0, CurlStub::usleepCalls()[1]);
+        $this->assertLessThanOrEqual(250_000, CurlStub::usleepCalls()[1]);
     }
 
     /** @dataProvider firstResponseStatusesThatMustNotRetry */
     public function testANonRateLimitedFirstResponseNeverCallsUsleep(int $status, string $body): void
     {
+        CurlStub::respond($status, $body);
+        CurlStub::respond($status, $body);
         CurlStub::respond($status, $body);
 
         try {
@@ -366,8 +370,21 @@ final class TaxLaneTest extends TestCase
         return [
             '200' => [200, '{}'],
             '400' => [400, json_encode(['error' => 'grossAnnualIncome is required and must be a number'])],
-            '500' => [500, json_encode(['error' => 'Internal Server Error'])],
         ];
+    }
+
+    public function testA400NeverRetriesEvenAcrossMultipleTransientAttemptBudget(): void
+    {
+        CurlStub::respond(400, json_encode(['error' => 'grossAnnualIncome is required and must be a number']));
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertSame(400, $exception->getCode());
+        }
+
+        $this->assertSame([], CurlStub::usleepCalls());
     }
 
     public function testACurlFailureThrowsTaxLaneConnectionExceptionSpecifically(): void
@@ -378,6 +395,89 @@ final class TaxLaneTest extends TestCase
         $this->expectExceptionMessage('Could not resolve host: api.taxlane.ng');
 
         TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+    }
+
+    public function testAConnectionFailureFollowedByASuccessRetriesOnceAndReturnsTheSecondAttemptsData(): void
+    {
+        CurlStub::fail('Could not resolve host: api.taxlane.ng');
+        CurlStub::respond(200, json_encode(['payeTax' => 123]));
+
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame(['payeTax' => 123], $response['data']);
+        $this->assertCount(1, CurlStub::usleepCalls());
+        $this->assertGreaterThanOrEqual(0, CurlStub::usleepCalls()[0]);
+        $this->assertLessThanOrEqual(250_000, CurlStub::usleepCalls()[0]);
+    }
+
+    public function testThreeConsecutiveConnectionFailuresThrowAfterTheThirdAttemptWithoutARetryAfterThat(): void
+    {
+        CurlStub::fail('Could not resolve host: api.taxlane.ng');
+        CurlStub::fail('Could not resolve host: api.taxlane.ng');
+        CurlStub::fail('Could not resolve host: api.taxlane.ng');
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneConnectionException to be thrown.');
+        } catch (TaxLaneConnectionException $exception) {
+            // Two retries attempted (3 attempts total) -- no fourth call.
+            $this->assertCount(2, CurlStub::usleepCalls());
+        }
+    }
+
+    public function testA502FollowedByA200RetriesOnceAndReturnsTheSecondAttemptsData(): void
+    {
+        CurlStub::respond(502, json_encode(['error' => 'Bad Gateway']));
+        CurlStub::respond(200, json_encode(['payeTax' => 123]));
+
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame(['payeTax' => 123], $response['data']);
+        $this->assertCount(1, CurlStub::usleepCalls());
+        $this->assertGreaterThanOrEqual(0, CurlStub::usleepCalls()[0]);
+        $this->assertLessThanOrEqual(250_000, CurlStub::usleepCalls()[0]);
+    }
+
+    public function testThreeConsecutiveFiveHundredsThrowTaxLaneApiExceptionAfterTheThirdAttempt(): void
+    {
+        CurlStub::respond(500, json_encode(['error' => 'Internal Server Error']));
+        CurlStub::respond(500, json_encode(['error' => 'Internal Server Error']));
+        CurlStub::respond(500, json_encode(['error' => 'Internal Server Error']));
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertNotInstanceOf(TaxLaneRateLimitException::class, $exception);
+            $this->assertSame(500, $exception->getCode());
+        }
+
+        $this->assertCount(2, CurlStub::usleepCalls());
+    }
+
+    public function testTransientBackoffDoublesBetweenTheFirstAndSecondRetry(): void
+    {
+        CurlStub::respond(500, json_encode(['error' => 'Internal Server Error']));
+        CurlStub::respond(500, json_encode(['error' => 'Internal Server Error']));
+        CurlStub::respond(200, json_encode(['payeTax' => 123]));
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $usleepCalls = CurlStub::usleepCalls();
+        $this->assertCount(2, $usleepCalls);
+        $this->assertGreaterThanOrEqual(0, $usleepCalls[0]);
+        $this->assertLessThanOrEqual(250_000, $usleepCalls[0]);
+        $this->assertGreaterThanOrEqual(0, $usleepCalls[1]);
+        $this->assertLessThanOrEqual(500_000, $usleepCalls[1]);
+    }
+
+    public function testASuccessfulFirstAttemptNeverCallsUsleep(): void
+    {
+        CurlStub::respond(200, json_encode(['payeTax' => 123]));
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame([], CurlStub::usleepCalls());
     }
 
     public function testASingleCatchTaxLaneExceptionBlockCatchesBothTheRateLimitAndConnectionFailureCases(): void

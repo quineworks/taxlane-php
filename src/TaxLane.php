@@ -486,6 +486,22 @@ final class TaxLane
     // cURL timeouts below.
     private const MAX_RETRY_WAIT_SECONDS = 5;
 
+    // A separate, independent retry budget for a 5xx/connection failure --
+    // 2 retries => at most 3 attempts total, bigger than the 429 budget
+    // above because there's no Retry-After-equivalent signal to tell the
+    // caller how long a genuinely transient blip needs (docs/product/
+    // php-sdk-retry-5xx-connection-errors.md in the taxlane-php mirror).
+    private const MAX_TRANSIENT_RETRIES = 2;
+
+    // Doubles each retry (0.25s, 0.5s) before TRANSIENT_BACKOFF_CAP_SECONDS
+    // caps it and full jitter is applied.
+    private const TRANSIENT_BACKOFF_BASE_SECONDS = 0.25;
+
+    // Ceiling on the backoff *before* jitter is applied -- same
+    // "don't hang the calling process forever" reasoning as
+    // MAX_RETRY_WAIT_SECONDS above.
+    private const TRANSIENT_BACKOFF_CAP_SECONDS = 2.0;
+
     // Built once from the 14 existing self::post($path, ...) call sites
     // above -- lets resolveFake() translate the internal REST path back to
     // the public method name a fake()'d consumer actually called, without
@@ -630,9 +646,17 @@ final class TaxLane
      * MAX_RETRY_WAIT_SECONDS, defaulting to 1s if the header is somehow
      * absent) -- safe to do automatically because every endpoint this SDK
      * calls is a pure, side-effect-free calculation (taxlane-php#41,
-     * docs/product/php-sdk-auto-retry-429.md in that mirror repo). Any
-     * other status, or a TaxLaneConnectionException, still throws
-     * immediately, unchanged.
+     * docs/product/php-sdk-auto-retry-429.md in that mirror repo).
+     *
+     * Also retries, via a second and independent budget (up to
+     * MAX_TRANSIENT_RETRIES retries, capped-exponential backoff with full
+     * jitter -- no Retry-After-equivalent exists for these), a
+     * TaxLaneConnectionException or a TaxLaneApiException whose status is
+     * >= 500: same side-effect-free reasoning applies identically to a
+     * dropped connection or a transient 5xx as to a 429 (docs/product/
+     * php-sdk-retry-5xx-connection-errors.md in that mirror repo). A plain
+     * 4xx other than 429 still throws immediately, unchanged -- a
+     * request-shape error produces the identical result on every retry.
      *
      * In fake mode (TaxLane::fake()), bypasses this retry loop -- and the
      * real network -- entirely; see resolveFake().
@@ -646,17 +670,39 @@ final class TaxLane
             return self::resolveFake($path, $body);
         }
 
-        $attempt = 0;
+        $rateLimitAttempt = 0;
+        $transientAttempt = 0;
         while (true) {
             try {
                 return self::attempt($path, $body, $baseUrl);
             } catch (TaxLaneRateLimitException $e) {
-                if ($attempt >= self::MAX_RETRIES) {
+                if ($rateLimitAttempt >= self::MAX_RETRIES) {
                     throw $e;
                 }
-                $attempt++;
+                $rateLimitAttempt++;
                 $wait = min($e->getRetryAfter() ?? 1, self::MAX_RETRY_WAIT_SECONDS);
                 usleep($wait * 1_000_000);
+            } catch (TaxLaneConnectionException | TaxLaneApiException $e) {
+                // A 429 is already handled above (it's a
+                // TaxLaneRateLimitException, a TaxLaneApiException subtype)
+                // -- this branch only ever sees a TaxLaneConnectionException
+                // or a *non*-429 TaxLaneApiException.
+                $isTransient = $e instanceof TaxLaneConnectionException || $e->getCode() >= 500;
+                if (!$isTransient || $transientAttempt >= self::MAX_TRANSIENT_RETRIES) {
+                    throw $e;
+                }
+                $transientAttempt++;
+                $base = min(
+                    self::TRANSIENT_BACKOFF_BASE_SECONDS * (2 ** ($transientAttempt - 1)),
+                    self::TRANSIENT_BACKOFF_CAP_SECONDS
+                );
+                // Full jitter (AWS Builders' Library's recommended
+                // default): a uniform random wait between 0 and $base, not
+                // a fixed delay plus jitter -- avoids every caller hitting
+                // a flaky endpoint at the same instant from retrying in
+                // lockstep.
+                $wait = random_int(0, (int) ($base * 1_000_000)) / 1_000_000;
+                usleep((int) ($wait * 1_000_000));
             }
         }
     }

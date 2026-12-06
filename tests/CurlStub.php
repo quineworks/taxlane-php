@@ -25,18 +25,20 @@ namespace TaxLane;
 final class CurlStub
 {
     /**
-     * Queued responses, consumed one-per-call by curl_exec() -- a retry
-     * test queues two (e.g. 429 then 200) via two respond() calls; a test
-     * that only calls respond() once keeps getting that same single entry
-     * repeated on every call, so every pre-existing single-respond() test
-     * keeps working unchanged.
+     * Queued results, consumed one-per-call by curl_exec() -- a retry test
+     * queues two (e.g. 429 then 200) via two respond() calls, or interleaves
+     * fail() and respond() to simulate a connection failure followed by a
+     * success; a test that only queues one entry keeps getting that same
+     * single entry repeated on every call, so every pre-existing
+     * single-entry test keeps working unchanged. Each entry is either a
+     * response (`respond()`) or a connection failure (`fail()`), the latter
+     * distinguished by having an `error` key and no `status` key.
      *
-     * @var array<int, array{status: int, body: string, headers: array<string, string>}>
+     * @var array<int, array{status: int, body: string, headers: array<string, string>}|array{error: string}>
      */
     private static array $responseQueue = [];
-    /** @var array{status: int, body: string, headers: array<string, string>}|null the response curl_exec() most recently served, for curl_getinfo() to read the matching status */
-    private static ?array $lastResponse = null;
-    private static ?string $error = null;
+    /** @var array{status: int, body: string, headers: array<string, string>}|array{error: string}|null the result curl_exec() most recently served */
+    private static ?array $lastResult = null;
     /** @var array{url: string, body: string}|null */
     private static ?array $request = null;
     /** @var callable|null */
@@ -67,13 +69,17 @@ final class CurlStub
             'body' => $body,
             'headers' => array_filter($merged, static fn ($value): bool => $value !== null),
         ];
-        self::$error = null;
     }
 
+    /**
+     * Queues a simulated curl_exec() === false connection failure --
+     * composes with respond() in the same queue (see $responseQueue's own
+     * docblock), so e.g. one fail() then one respond(200, ...) simulates a
+     * connection blip followed by a successful retry.
+     */
     public static function fail(string $error): void
     {
-        self::$error = $error;
-        self::$responseQueue = [];
+        self::$responseQueue[] = ['error' => $error];
     }
 
     /** @return array{url: string, body: string}|null */
@@ -91,8 +97,7 @@ final class CurlStub
     public static function reset(): void
     {
         self::$responseQueue = [];
-        self::$lastResponse = null;
-        self::$error = null;
+        self::$lastResult = null;
         self::$request = null;
         self::$headerFunction = null;
         self::$options = null;
@@ -133,33 +138,38 @@ final class CurlStub
         return self::$headerFunction;
     }
 
-    /** @internal used by the curl_* stub functions below */
+    /**
+     * @internal used by curl_error() to read the error of the result
+     *     curl_exec() most recently served via nextResult() -- null unless
+     *     that result was a fail()'d entry.
+     */
     public static function pendingError(): ?string
     {
-        return self::$error;
+        return self::$lastResult['error'] ?? null;
     }
 
     /**
-     * @internal used by curl_exec() to consume the next queued response --
+     * @internal used by curl_exec() to consume the next queued result --
      *     shifts it off the queue unless it's the last one, in which case
      *     it repeats (see $responseQueue's own docblock).
      */
-    public static function nextResponse(): ?array
+    public static function nextResult(): ?array
     {
-        self::$lastResponse = count(self::$responseQueue) > 1
+        self::$lastResult = count(self::$responseQueue) > 1
             ? array_shift(self::$responseQueue)
             : (self::$responseQueue[0] ?? null);
-        return self::$lastResponse;
+        return self::$lastResult;
     }
 
     /**
      * @internal used by curl_getinfo() to read the status of the response
-     *     curl_exec() most recently served via nextResponse() -- does not
-     *     advance the queue itself.
+     *     curl_exec() most recently served via nextResult() -- null if that
+     *     result was a fail()'d entry instead. Does not advance the queue
+     *     itself.
      */
     public static function pendingResponse(): ?array
     {
-        return self::$lastResponse;
+        return isset(self::$lastResult['error']) ? null : self::$lastResult;
     }
 
     /** @internal used by the usleep() stub below */
@@ -191,20 +201,20 @@ function curl_setopt_array($ch, array $options): bool
 
 function curl_exec($ch)
 {
-    if (CurlStub::pendingError() !== null) {
+    $result = CurlStub::nextResult();
+
+    if (isset($result['error'])) {
         return false;
     }
 
-    $response = CurlStub::nextResponse();
-
     $headerFunction = CurlStub::headerFunction();
     if ($headerFunction !== null) {
-        foreach ($response['headers'] ?? [] as $name => $value) {
+        foreach ($result['headers'] ?? [] as $name => $value) {
             $headerFunction($ch, "{$name}: {$value}\r\n");
         }
     }
 
-    return $response['body'] ?? '';
+    return $result['body'] ?? '';
 }
 
 // Shadows the global usleep() the same way the curl_* functions above

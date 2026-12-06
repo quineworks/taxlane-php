@@ -1,0 +1,33 @@
+# platform#4964: CI coverage for `decideStaleAction()`/`isStale()`/
+# `findResumeCondition()`'s fixture test
+# (`scripts/test-stale-open-issue-sweep.cjs`). Same shape as
+# `merged-issue-sweep-test.yml` -- path-filtered so it only fires on a PR
+# actually touching the pure logic, its test, the live glue, or the
+# workflow that wires it up.
+name: stale-open-issue-sweep-test
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+    paths:
+      - "scripts/stale-open-issue-sweep.cjs"
+      - "scripts/test-stale-open-issue-sweep.cjs"
+      - "scripts/stale-open-issue-sweep-run.cjs"
+      - "scripts/sub-issues-utils.cjs"
+      - ".github/workflows/stale-open-issue-sweep.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stale-open-issue-sweep-test-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ondemand-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run decideStaleAction() fixture tests
+        run: node scripts/test-stale-open-issue-sweep.cjs

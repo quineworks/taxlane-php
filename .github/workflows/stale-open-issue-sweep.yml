@@ -25,8 +25,16 @@
 #     DoD is genuinely met despite the hold, self-heal-close it (the hold
 #     yields to a verified-met DoD, platform#4963's own title); if the
 #     fetched sub-issue list can't be trusted (cross-repo truncation),
-#     escalate rather than guess; otherwise skip (real open sub-issues,
-#     legitimately held).
+#     escalate rather than guess; otherwise (real open sub-issues,
+#     legitimately held) migrate-to-event-watch -- write a row to
+#     `quineworks-tracking-parent-watches` (same table/shape
+#     `agent/bin/file-tracking-parent` writes for a brand-new parent) and
+#     close the issue, rather than leaving it open indefinitely as the
+#     wait signal (platform#4994, CEO directive, permanent, highest
+#     priority: an open ticket is never the mechanism that tracks
+#     "sub-issues still in progress"). `tracking_parent_watch_resolver`
+#     (handler.py, EventBridge rule on `quineworks-events`) nudges the
+#     owning role the moment every linked sub-issue is genuinely closed.
 #   - `blocked` present with an explicit, parseable resume condition
 #     already written in a recent comment (the literal phrase "resume
 #     condition" plus an RFC3339 timestamp or an issue/PR reference) ->

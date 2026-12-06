@@ -1,0 +1,218 @@
+# Post-merge safety net for #522, companion to `closing-keyword-check.yml`.
+# That check catches the common case before merge; this one catches
+# whatever slips through anyway (a squash-merge that drops the keyword
+# parsing, a renamed default branch, an edited-after-merge body, or simply
+# a PR that predates the preventive check). Same shape as
+# `label-enforcer.yml`: a marker label doubles as this workflow's own
+# dedupe state, and a `cto` triage job gets enqueued straight from Actions
+# rather than auto-closing — a PR can legitimately be partial progress, so
+# a human-shaped judgment call (routed to `cto`) confirms before anything
+# closes.
+#
+# Two triggers in one file:
+#   - `pull_request` `closed`, gated on `.merged == true`: extract the same
+#     bare `#NNN` set used by `closing-keyword-check.yml` from the merged
+#     PR's title+body. A number with NO marker at all is the original #522
+#     "leaked" case (unchanged): resolve via `gh api repos/$REPO/issues/$NNN`
+#     (skip PRs, skip unresolved numbers), and for any resolved issue still
+#     `open`, flag it regardless of *why* GitHub's own keyword-close didn't
+#     fire. A number covered by an explicit non-closing marker
+#     (`Related to`/`Refs`/`Part of`/`See`/`Contributes to`/`Tracked by
+#     #NNN`, same-repo OR true `owner/repo#NNN` cross-repo syntax —
+#     `NON_CLOSING_MARKER`/`collectCovered()` from `closing-keyword-utils.cjs`,
+#     #3551/#1069) used to be treated as "deliberate, not a leak" and
+#     skipped outright — platform#4906: that's right for a single marker
+#     mention on its own, but gives a ticket legitimately split across 2+
+#     PRs (same-repo or cross-repo) no automated path to a
+#     close-confirmation once the last of them lands (tethra#284 sat open
+#     ~19h this way). So each marker-covered candidate is now re-checked:
+#     scan the *issue's own* body/comments (not the merging PR's) for every
+#     `#NNN`/`owner/repo#NNN` reference, resolve each to a PR, and flag the
+#     issue only once every one of them has merged — same
+#     `needs-close-check` label + comment + `cto` triage path as the
+#     original leaked case, still a human/agent-judgment confirmation, not
+#     an auto-close. Pure decision logic lives in `scripts/
+#     issue-close-enforcer.cjs` (fixture-tested by `scripts/
+#     test-issue-close-enforcer.cjs`); `scripts/issue-close-enforcer-run.cjs`
+#     is the live glue (same split `scripts/merged-issue-sweep*.cjs` and
+#     `scripts/tracking-parent-auto-closer.cjs` already use). Both the
+#     original leaked case and this new multi-PR case are gated on the
+#     `needs-close-check` marker not already being present per issue (now
+#     checked per-repo, since a flagged issue can live in a different repo
+#     than the merging PR), so redelivered events or multiple merges don't
+#     spam duplicate comments/enqueues.
+#   - `issues` `closed`: if the closed issue carries `needs-close-check`,
+#     remove it (self-heal, mirrors `label-enforcer.yml`'s own marker
+#     removal when an `agent-<role>` label lands). Runs in whichever repo
+#     the issue actually lives in (this workflow is synced to every product
+#     repo), so a cross-repo flag self-heals correctly without this job
+#     needing to do anything cross-repo itself.
+#
+# Runner has node/jq/gh/aws, no python3 (`infra/ci_runner_bootstrap.sh.tftpl`).
+# The scan+flag step now does `actions/checkout` + `require()`s the scripts
+# above (needed to resolve a cross-repo issue's own referenced PRs); the
+# Ensure-marker and Self-heal steps stay heredoc'd Node/bash with no
+# checkout, same as `closing-keyword-check.yml`, since they only ever touch
+# the current repo.
+#
+# Cross-repo reads/writes (resolving a cross-repo issue/PR, labeling and
+# commenting on a cross-repo issue) need a token wider than the default
+# per-run `github.token`, which GitHub Actions scopes to only the repo this
+# workflow runs in. Same fix `tracking-parent-auto-closer.yml` already
+# applies for its own cross-repo tracking-parent case (platform#4294/#4301):
+# fetch the org-wide `github_token` PAT from the field-scoped secrets broker
+# (`infra/secrets_broker.tf`) under the `quineworks-github-actions` OIDC
+# role, and use it for the scan+flag step. This workflow only triggers on a
+# PR actually merging (not every PR event, unlike `closing-keyword-check.yml`
+# — see that workflow's own header comment for why it deliberately stays on
+# the narrower default token), so the wider blast radius of an org-wide
+# write-capable credential is proportionate here.
+#
+# #2195: both `gh label create` (Ensure-marker step) and `gh issue view`
+# (Self-heal step) 503'd bare, one-shot, with no retry — same failure class
+# reviewer.md's review-verdict status POST hit and was hardened against in
+# #2191/PR#2192 (bounded retry w/ backoff on transient GitHub API 5xx). Every
+# un-retried `gh` write/read in this workflow gets the same `retry()` wrapper
+# (bash) or `gh()` helper (Node) treatment; the one exception is the scan+flag
+# step's own dedupe check, which already degrades gracefully on failure
+# (falls back to "not flagged yet") by design, not by omission.
+name: issue-close-enforcer
+
+on:
+  pull_request:
+    types: [closed]
+  issues:
+    types: [closed]
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: issue-close-enforcer-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  enforce:
+    runs-on: ondemand-x86_64
+    steps:
+      - name: Ensure the needs-close-check marker exists
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          retry() {
+            for attempt in 1 2 3 4 5; do
+              "$@" && return 0
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+
+          if ! retry gh label create needs-close-check \
+            --repo "$REPO" \
+            --color fbca04 \
+            --description "Merged PR had no closing keyword; issue still open. Flagged by issue-close-enforcer.yml (#522)" \
+            --force; then
+            echo "::error::gh label create failed after 5 attempts (transient GitHub API 5xx) — #2195" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' && github.event.pull_request.merged == true
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: github.event_name == 'pull_request' && github.event.pull_request.merged == true
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Fetch cross-repo GitHub token
+        if: github.event_name == 'pull_request' && github.event.pull_request.merged == true
+        # Reads the `github_token` field from the field-scoped secrets
+        # broker (platform#2276) — see this workflow's header comment
+        # (platform#4906, same approach as `tracking-parent-auto-closer.yml`'s
+        # platform#4294/#4301) for why the plain `github.token` can't read
+        # or write a cross-repo issue/PR.
+        run: |
+          BROKER_RESPONSE=$(curl -fsS \
+            --aws-sigv4 "aws:amz:us-east-1:execute-api" \
+            --user "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" \
+            -H "x-amz-security-token: ${AWS_SESSION_TOKEN}" \
+            "https://r4c8q4snw0.execute-api.us-east-1.amazonaws.com/secret?field=github_token")
+          GITHUB_PAT=$(jq -r '.value' <<<"$BROKER_RESPONSE")
+          echo "::add-mask::${GITHUB_PAT}"
+          echo "GH_TOKEN=${GITHUB_PAT}" >> "$GITHUB_ENV"
+
+      - name: Scan merged PR and flag any issue (same-repo or cross-repo) it leaves open
+        id: scan
+        if: github.event_name == 'pull_request' && github.event.pull_request.merged == true
+        env:
+          REPO: ${{ github.repository }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: node scripts/issue-close-enforcer-run.cjs
+
+      - name: Enqueue cto triage job
+        if: github.event_name == 'pull_request' && github.event.pull_request.merged == true && steps.scan.outputs.newly_flagged != ''
+        env:
+          NEWLY_FLAGGED: ${{ steps.scan.outputs.newly_flagged }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        # chat_id must match var.ceo_chat_ids in infra/variables.tf — GitHub
+        # Actions has no read access to Terraform state, so this list is
+        # kept in sync by hand (same note as label-enforcer.yml/
+        # request-review.yml).
+        run: |
+          ISSUE_LIST=$(echo "$NEWLY_FLAGGED" | sed 's/,/, /g')
+          BODY=$(jq -n \
+            --arg ctx "Merged PR ${PR_URL} (#${PR_NUMBER}) referenced issue(s) ${ISSUE_LIST} with no closing keyword (or, for a multi-PR/cross-repo ticket, every other PR it references has now also merged), and they're still open — issue-close-enforcer.yml flagged them with needs-close-check. Confirm whether each is actually done (close it, linking the PR(s)) or genuinely still open (partial-progress PR — leave open, remove needs-close-check, comment why). Before dispatching any new remediation work for a flagged issue, search for other open issues/PRs already referencing it (e.g. gh issue list --search \"#<N> in:body,title\" --state open, gh pr list --search \"#<N> in:body,title\" --state open) across relevant repos. If one is already in flight, let it finish (comment + remove needs-close-check once it lands) instead of starting a second, independent chain." \
+            '{role: "cto", context: $ctx, chat_id: "1952896608,5209713934", depth: 0}')
+          aws sqs send-message \
+            --queue-url https://sqs.us-east-1.amazonaws.com/324568509417/quineworks-work \
+            --message-body "$BODY"
+
+      - name: Self-heal — remove stale marker when the issue closes
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          retry() {
+            for attempt in 1 2 3 4 5; do
+              "$@" && return 0
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+
+          view_issue() {
+            gh issue view "$ISSUE_NUMBER" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")' \
+              > /tmp/issue-close-enforcer-labels.txt 2> /tmp/issue-close-enforcer-view.err
+          }
+
+          if ! retry view_issue; then
+            # A closed issue that's since been deleted resolves to a permanent
+            # GraphQL "could not resolve"/REST 410, not the transient 5xx this
+            # retry wrapper targets — there's no marker left to remove on a
+            # deleted issue, so treat it as nothing-to-do rather than failing.
+            if grep -qi 'could not resolve to an issue or pull request\|this issue was deleted' /tmp/issue-close-enforcer-view.err; then
+              echo "Issue #${ISSUE_NUMBER} no longer resolvable (deleted) — nothing to self-heal." >&2
+              exit 0
+            fi
+            echo "::error::gh issue view failed after 5 attempts (transient GitHub API 5xx) — #2195" >&2
+            cat /tmp/issue-close-enforcer-view.err >&2
+            exit 1
+          fi
+          LABELS=$(cat /tmp/issue-close-enforcer-labels.txt)
+          if echo ",${LABELS}," | grep -q ',needs-close-check,'; then
+            if ! retry gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label needs-close-check; then
+              echo "::error::gh issue edit --remove-label failed after 5 attempts (transient GitHub API 5xx) — #2195" >&2
+              exit 1
+            fi
+          fi

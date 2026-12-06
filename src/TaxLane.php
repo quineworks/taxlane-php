@@ -30,6 +30,24 @@ namespace TaxLane;
  * Unknown/misspelled request keys are passed straight through to the API
  * and surfaced via that endpoint's existing 400 validation, not caught
  * client-side.
+ *
+ * @phpstan-type TaxLanePayeResult array{
+ *     taxableIncome: int|float,
+ *     payeTax: int|float,
+ *     annualTax: int|float,
+ *     monthlyTax: int|float,
+ *     reliefs: array{
+ *         rentRelief: int|float,
+ *         pensionRelief: int|float,
+ *         nhfRelief: int|float,
+ *         nhisRelief: int|float,
+ *         lifeAssurancePremiumRelief: int|float,
+ *         housingLoanInterestRelief: int|float,
+ *         minimumWageExempt: bool,
+ *         taxableTerminationBenefit: int|float,
+ *     },
+ *     bandBreakdown: list<array{from: int|float, to: int|float, rate: float, taxInBand: int|float}>,
+ * }
  */
 final class TaxLane
 {
@@ -60,7 +78,7 @@ final class TaxLane
      *     `secondaryAnnualIncome`, `annualRentPaid`, `terminationBenefit`,
      *     `pensionContribution`, `nhfContribution`, `nhisContribution`,
      *     `lifeAssurancePremiumContribution`.
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{data: TaxLanePayeResult, rateLimit: array{limit: int, remaining: int, reset: int}}
      *     `data` has `taxableIncome`, `payeTax`, `annualTax`, `monthlyTax`,
      *     a `reliefs` breakdown, and a `bandBreakdown` array.
      * @throws TaxLaneApiException on a non-200 response.
@@ -78,7 +96,7 @@ final class TaxLane
      * there is no partial-success mode.
      *
      * @param array{employees: array<int, array<string, mixed>>} $input
-     * @return array{data: array{results: array<int, array<string, mixed>>}, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{data: array{results: list<TaxLanePayeResult>}, rateLimit: array{limit: int, remaining: int, reset: int}}
      * @throws TaxLaneApiException on a non-200 response.
      */
     public static function calculatePayrollBatch(array $input, ?string $baseUrl = null): array
@@ -93,7 +111,10 @@ final class TaxLane
      * @param array<string, mixed> $input `amount`, `mode`
      *     (`TaxLane\Enums\VatMode`, or the raw string
      *     "exclusive"|"inclusive"), `zeroRated`.
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{net: int|float, vat: int|float, gross: int|float},
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `net`, `vat`, `gross`.
      * @throws TaxLaneApiException on a non-200 response.
      */
@@ -107,7 +128,16 @@ final class TaxLane
      * does. `turnover` is the only field.
      *
      * @param array<string, mixed> $input `turnover`.
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         turnover: int|float,
+     *         taxOwed: int|float,
+     *         belowFloor: bool,
+     *         monthlySetAside: int|float,
+     *         turnoverToFloor: int|float,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `turnover`, `taxOwed`, `belowFloor`, `monthlySetAside`,
      *     `turnoverToFloor`.
      * @throws TaxLaneApiException on a non-200 response.
@@ -127,7 +157,17 @@ final class TaxLane
      *     `qualifyingCapitalExpenditure`, `capitalAllowanceAssetClass`
      *     (`TaxLane\Enums\CapitalAllowanceAssetClass`, or the equivalent
      *     raw string).
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         turnover: int|float,
+     *         allowableExpenses: int|float,
+     *         capitalAllowance: int|float,
+     *         taxableProfit: int|float,
+     *         taxOwed: int|float,
+     *         effectiveRate: float,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `turnover`, `allowableExpenses`, `capitalAllowance`,
      *     `taxableProfit`, `taxOwed`, `effectiveRate`.
      * @throws TaxLaneApiException on a non-200 response.
@@ -145,7 +185,22 @@ final class TaxLane
      *
      * @param array<string, mixed> $input `turnover`, `fixedAssets`,
      *     `isProfessionalServices`, `taxableProfit`, `assessableProfit`.
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         eligibility: array{
+     *             turnover: int|float,
+     *             fixedAssets: int|float,
+     *             isProfessionalServices: bool,
+     *             turnoverEligible: bool,
+     *             fixedAssetsEligible: bool,
+     *             eligible: bool,
+     *             rate?: float,
+     *         },
+     *         standardRate?: array{taxableProfit: int|float, annualTax: int|float},
+     *         developmentLevy?: array{assessableProfit: int|float, developmentLevy: int|float},
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `eligibility` always; `standardRate` and
      *     `developmentLevy` only when their triggering field was sent.
      * @throws TaxLaneApiException on a non-200 response.
@@ -164,7 +219,18 @@ final class TaxLane
      *     (`TaxLane\Enums\WhtTransactionType`, or the equivalent raw
      *     string), `amount`, `mode` (`TaxLane\Enums\WhtAmountMode`, or
      *     the raw string "gross"|"net").
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         transactionType: string,
+     *         mode: string,
+     *         amount: int|float,
+     *         rate: float,
+     *         gross: int|float,
+     *         withheld: int|float,
+     *         net: int|float,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `transactionType`, `mode`, `amount`, `rate`, `gross`,
      *     `withheld`, `net`.
      * @throws TaxLaneApiException on a non-200 response.
@@ -182,7 +248,19 @@ final class TaxLane
      * @param array<string, mixed> $input `annualBasicSalary`,
      *     `annualHousingAllowance`, `annualTransportAllowance`,
      *     `annualOtherAllowances`, `annualRentPaid`.
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         annualGrossPay: int|float,
+     *         pensionablePay: int|float,
+     *         employerPensionContribution: int|float,
+     *         employerNhisContribution: int|float,
+     *         employerNsitfContribution: int|float,
+     *         employerItfContribution: int|float,
+     *         totalStatutoryEmployerCost: int|float,
+     *         employeePaye: TaxLanePayeResult,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `annualGrossPay`, `pensionablePay`, the four statutory
      *     employer contributions, `totalStatutoryEmployerCost`, and a
      *     nested `employeePaye` object (the same shape calculatePaye()'s
@@ -210,7 +288,16 @@ final class TaxLane
      *     `isRegulatedSecuritiesLendingTransfer`, `digitalAssetCategory`
      *     (`TaxLane\Enums\DigitalAssetCategory`, or the equivalent raw
      *     string), `otherAnnualTaxableIncome`, `isSmallCompany`.
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         chargeableGain: int|float,
+     *         exempt: bool,
+     *         exemptReason?: string,
+     *         cgtLiability: int|float,
+     *         vaWithholdingEstimate?: int|float,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `chargeableGain`, `exempt`, `exemptReason` (only when
      *     exempt), `cgtLiability`, and `vaWithholdingEstimate` (digital
      *     assets only, categories with a 1% disposal withholding).
@@ -227,7 +314,16 @@ final class TaxLane
      * @param array<string, mixed> $input `instrumentType`
      *     (`TaxLane\Enums\StampDutyInstrumentType`, or the equivalent
      *     raw string), `amount`.
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         instrumentType: string,
+     *         amount: int|float,
+     *         rate: float|null,
+     *         duty: int|float,
+     *         exempt: bool,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `instrumentType`, `amount`, `rate` (null for the two
      *     fixed-fee instrument types), `duty`, `exempt`.
      * @throws TaxLaneApiException on a non-200 response.
@@ -245,7 +341,23 @@ final class TaxLane
      * @param array<string, mixed> $input `fob`, `freight`, `insurance`,
      *     `band` (`TaxLane\Enums\ImportDutyBand`, or the equivalent raw
      *     string), `customDutyRatePercent`.
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         fob: int|float,
+     *         freight: int|float,
+     *         insurance: int|float,
+     *         cif: int|float,
+     *         band: string,
+     *         dutyRate: float,
+     *         duty: int|float,
+     *         surcharge: int|float,
+     *         etls: int|float,
+     *         fcs: int|float,
+     *         vat: int|float,
+     *         totalLandedCost: int|float,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `fob`, `freight`, `insurance`, `cif`, `band`,
      *     `dutyRate`, `duty`, `surcharge`, `etls`, `fcs`, `vat`,
      *     `totalLandedCost`.
@@ -262,7 +374,14 @@ final class TaxLane
      * is the only field.
      *
      * @param array<string, mixed> $input `annualBasicSalary`.
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         annualBasicSalary: int|float,
+     *         annualNhfContribution: int|float,
+     *         monthlyNhfContribution: int|float,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `annualBasicSalary`, `annualNhfContribution`,
      *     `monthlyNhfContribution`.
      * @throws TaxLaneApiException on a non-200 response.
@@ -283,7 +402,17 @@ final class TaxLane
      *     `voluntaryContribution`, `currentRsaBalance`, `yearsToProject`
      *     (defaults to 10, clamped to 50), `assumedAnnualGrowthRate`
      *     (defaults to 0.07).
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         pensionablePay: int|float,
+     *         employeeContribution: int|float,
+     *         employerContribution: int|float,
+     *         voluntaryContribution: int|float,
+     *         totalAnnualContribution: int|float,
+     *         projection: list<array{year: int, balance: int|float}>,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `pensionablePay`, `employeeContribution`,
      *     `employerContribution`, `voluntaryContribution`,
      *     `totalAnnualContribution`, and `projection` (an array of
@@ -313,7 +442,17 @@ final class TaxLane
      *     broughtForwardUnclaimedCapitalAllowance?: int|float,
      *     capitalAllowances?: array<string, array{qualifyingExpenditure?: int|float, broughtForwardWrittenDownValue?: int|float}>
      * } $input
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{
+     *     data: array{
+     *         assessableProfit: int|float,
+     *         lossReliefApplied: int|float,
+     *         lossReliefCarriedForward: int|float,
+     *         capitalAllowanceApplied: int|float,
+     *         capitalAllowanceCarriedForward: int|float,
+     *         taxableProfit: int|float,
+     *     },
+     *     rateLimit: array{limit: int, remaining: int, reset: int},
+     * }
      *     `data` has `assessableProfit`, `lossReliefApplied`,
      *     `lossReliefCarriedForward`, `capitalAllowanceApplied`,
      *     `capitalAllowanceCarriedForward`, `taxableProfit`.

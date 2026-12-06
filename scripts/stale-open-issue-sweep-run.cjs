@@ -291,6 +291,35 @@ function createWakeSchedule({ id, repo, issueNumber, role, resumeTask, wakeAt, p
   awsCli(['scheduler', 'get-schedule', '--name', id, '--group-name', WAKES_GROUP]);
 }
 
+const TRACKING_PARENT_WATCHES_TABLE = 'quineworks-tracking-parent-watches';
+
+// platform#4994: same role for the `migrate-to-event-watch` action that
+// `createWakeSchedule()` above plays for `schedule-and-close` -- this
+// mirrors `agent/bin/file-tracking-parent`'s own put-item + read-after-
+// write get-item call sequence directly in Node (this runner has no
+// python3 either, see createWakeSchedule()'s own header comment for why
+// that CLI's python3-built JSON can't just be shelled out to here).
+function createTrackingParentWatch({ repo, issueNumber }) {
+  const id = `${repo}#${issueNumber}`;
+  const item = JSON.stringify({
+    id: { S: id },
+    repo: { S: repo },
+    number: { N: String(issueNumber) },
+    created_at: { S: new Date().toISOString().replace(/\.\d+Z$/, 'Z') },
+  });
+
+  awsCli(['dynamodb', 'put-item', '--table-name', TRACKING_PARENT_WATCHES_TABLE, '--item', item]);
+
+  // Read-after-write check, same durability guarantee add-commitment/
+  // file-tracking-parent's own get-item gives.
+  awsCli([
+    'dynamodb', 'get-item',
+    '--table-name', TRACKING_PARENT_WATCHES_TABLE,
+    '--key', JSON.stringify({ id: { S: id } }),
+    '--consistent-read',
+  ]);
+}
+
 async function run({ repo }) {
   const openIssues = fetchOpenIssues(repo);
   console.log(`${repo}: ${openIssues.length} open issue(s) to check.`);
@@ -300,6 +329,7 @@ async function run({ repo }) {
   const dispatched = [];
   const closed = [];
   const scheduled = [];
+  const migrated = [];
   const escalated = [];
   const failed = [];
 
@@ -346,7 +376,32 @@ async function run({ repo }) {
 
       console.log(`${repo}#${issue.number}: ${decision.action} -- ${decision.reason}`);
 
-      if (decision.action === 'skip-wake-covered' || decision.action === 'skip-ceo-blocker' || decision.action === 'skip-held-open-subissues') {
+      if (decision.action === 'skip-wake-covered' || decision.action === 'skip-ceo-blocker') {
+        continue;
+      }
+
+      if (decision.action === 'migrate-to-event-watch') {
+        // platform#4994: this legacy open+held parent has real open
+        // sub-issues and has sat idle >2h -- rather than leaving it open
+        // indefinitely (the banned pattern), migrate it onto the same
+        // event-driven watch every new tracking parent is filed with from
+        // the start (`agent/bin/file-tracking-parent`). `tracking-parent-
+        // hold` stays on the issue (same "being watched" meaning it has on
+        // a freshly-filed parent); `tracking_parent_watch_resolver` nudges
+        // the owning role the moment every linked sub-issue is genuinely
+        // closed, no sweep interval involved in that part.
+        createTrackingParentWatch({ repo, issueNumber: issue.number });
+        gh([
+          'issue', 'close', String(issue.number),
+          '--repo', repo,
+          '--comment',
+          `tracking-parent-hold present with real open sub-issues, idle >2h (${decision.reason}) -- migrated onto ` +
+            'the event-driven tracking-parent watch (`quineworks-tracking-parent-watches`) and closed rather than ' +
+            'left open as the wait mechanism (platform#4994, CEO directive, permanent, highest priority). ' +
+            '`tracking_parent_watch_resolver` nudges the owning role the moment every linked sub-issue is genuinely ' +
+            'closed -- this parent being closed does not stop its sub-issues from being tracked/worked independently.',
+        ]);
+        migrated.push({ number: issue.number, reason: decision.reason });
         continue;
       }
 
@@ -443,17 +498,18 @@ async function run({ repo }) {
     }
   }
 
-  return { dispatched, closed, scheduled, escalated, failed };
+  return { dispatched, closed, scheduled, migrated, escalated, failed };
 }
 
 module.exports = { run };
 
 if (require.main === module) {
   const repo = process.env.REPO;
-  run({ repo }).then(({ dispatched, closed, scheduled, escalated, failed }) => {
+  run({ repo }).then(({ dispatched, closed, scheduled, migrated, escalated, failed }) => {
     console.log(
       `Dispatched ${dispatched.length}. Closed (self-heal) ${closed.length}. ` +
-        `Scheduled-and-closed ${scheduled.length}. Escalated ${escalated.length}. Failed-to-escalate ${failed.length}.`,
+        `Scheduled-and-closed ${scheduled.length}. Migrated-to-event-watch ${migrated.length}. ` +
+        `Escalated ${escalated.length}. Failed-to-escalate ${failed.length}.`,
     );
     const fs = require('fs');
     // base64'd: a failure reason is arbitrary text and could contain a

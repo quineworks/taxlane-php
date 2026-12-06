@@ -170,3 +170,64 @@ test('decideStaleAction: tracking-parent-hold takes precedence over a blocked la
   });
   assert.equal(result.action, 'migrate-to-event-watch');
 });
+
+test('decideStaleAction: tracking-parent-hold takes precedence over a live wake on the parent itself (tax-lane#3439 regression)', () => {
+  // The exact bug shape: a held legacy parent kept rescheduling a wake on
+  // itself every recheck, which used to short-circuit to skip-wake-covered
+  // here and never reach the DoD re-check below -- letting it sit
+  // open+held indefinitely despite platform#4994's 2h bar.
+  const result = decideStaleAction({
+    hasLiveWake: true,
+    hasCeoBlockerLabel: false,
+    hasHoldLabel: true,
+    subIssues: [{ number: 1, state: 'open' }],
+  });
+  assert.equal(result.action, 'migrate-to-event-watch');
+});
+
+test('decideStaleAction: tracking-parent-hold + live wake, DoD actually met -> self-heal-close, not skip-wake-covered', () => {
+  const result = decideStaleAction({
+    hasLiveWake: true,
+    hasCeoBlockerLabel: false,
+    hasHoldLabel: true,
+    subIssues: [{ number: 1, state: 'closed' }],
+  });
+  assert.equal(result.action, 'self-heal-close');
+});
+
+test('decideStaleAction: needs-ceo-decision still wins over tracking-parent-hold, even with open sub-issues (PR #5007 review)', () => {
+  // The hold-before-wake reorder above must not also move hasHoldLabel
+  // ahead of hasCeoBlockerLabel: a genuine CEO blocker on a held tracking
+  // parent is not something this sweep second-guesses by running the
+  // hold's own DoD re-check instead.
+  const result = decideStaleAction({
+    hasLiveWake: false,
+    hasCeoBlockerLabel: true,
+    hasHoldLabel: true,
+    subIssues: [{ number: 1, state: 'open' }],
+  });
+  assert.equal(result.action, 'skip-ceo-blocker');
+});
+
+test('decideStaleAction: needs-ceo-decision wins over tracking-parent-hold even when the hold DoD is already met', () => {
+  // Same precedence, but with the DoD actually satisfied -- the CEO
+  // blocker still wins; this sweep doesn't self-heal-close out from under
+  // an explicit needs-ceo-decision.
+  const result = decideStaleAction({
+    hasLiveWake: false,
+    hasCeoBlockerLabel: true,
+    hasHoldLabel: true,
+    subIssues: [{ number: 1, state: 'closed' }],
+  });
+  assert.equal(result.action, 'skip-ceo-blocker');
+});
+
+test('decideStaleAction: needs-ceo-decision + tracking-parent-hold + live wake all present -> CEO blocker still wins', () => {
+  const result = decideStaleAction({
+    hasLiveWake: true,
+    hasCeoBlockerLabel: true,
+    hasHoldLabel: true,
+    subIssues: [{ number: 1, state: 'open' }],
+  });
+  assert.equal(result.action, 'skip-ceo-blocker');
+});

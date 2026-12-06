@@ -24,8 +24,18 @@ namespace TaxLane;
  */
 final class CurlStub
 {
-    /** @var array{status: int, body: string, headers: array<string, string>}|null */
-    private static ?array $response = null;
+    /**
+     * Queued responses, consumed one-per-call by curl_exec() -- a retry
+     * test queues two (e.g. 429 then 200) via two respond() calls; a test
+     * that only calls respond() once keeps getting that same single entry
+     * repeated on every call, so every pre-existing single-respond() test
+     * keeps working unchanged.
+     *
+     * @var array<int, array{status: int, body: string, headers: array<string, string>}>
+     */
+    private static array $responseQueue = [];
+    /** @var array{status: int, body: string, headers: array<string, string>}|null the response curl_exec() most recently served, for curl_getinfo() to read the matching status */
+    private static ?array $lastResponse = null;
     private static ?string $error = null;
     /** @var array{url: string, body: string}|null */
     private static ?array $request = null;
@@ -33,6 +43,8 @@ final class CurlStub
     private static $headerFunction = null;
     /** @var array<int, mixed>|null the exact options last passed to curl_setopt_array() */
     private static ?array $options = null;
+    /** @var array<int, int> microsecond values passed to usleep() in call order */
+    private static array $usleepCalls = [];
 
     /**
      * @param array<string, string|null> $headers defaults to the three
@@ -50,7 +62,7 @@ final class CurlStub
             'X-RateLimit-Reset' => '1757750400',
         ], $headers);
 
-        self::$response = [
+        self::$responseQueue[] = [
             'status' => $status,
             'body' => $body,
             'headers' => array_filter($merged, static fn ($value): bool => $value !== null),
@@ -61,7 +73,7 @@ final class CurlStub
     public static function fail(string $error): void
     {
         self::$error = $error;
-        self::$response = null;
+        self::$responseQueue = [];
     }
 
     /** @return array{url: string, body: string}|null */
@@ -70,13 +82,21 @@ final class CurlStub
         return self::$request;
     }
 
+    /** @return array<int, int> microsecond values passed to usleep() in call order */
+    public static function usleepCalls(): array
+    {
+        return self::$usleepCalls;
+    }
+
     public static function reset(): void
     {
-        self::$response = null;
+        self::$responseQueue = [];
+        self::$lastResponse = null;
         self::$error = null;
         self::$request = null;
         self::$headerFunction = null;
         self::$options = null;
+        self::$usleepCalls = [];
     }
 
     /**
@@ -119,10 +139,33 @@ final class CurlStub
         return self::$error;
     }
 
-    /** @internal used by the curl_* stub functions below */
+    /**
+     * @internal used by curl_exec() to consume the next queued response --
+     *     shifts it off the queue unless it's the last one, in which case
+     *     it repeats (see $responseQueue's own docblock).
+     */
+    public static function nextResponse(): ?array
+    {
+        self::$lastResponse = count(self::$responseQueue) > 1
+            ? array_shift(self::$responseQueue)
+            : (self::$responseQueue[0] ?? null);
+        return self::$lastResponse;
+    }
+
+    /**
+     * @internal used by curl_getinfo() to read the status of the response
+     *     curl_exec() most recently served via nextResponse() -- does not
+     *     advance the queue itself.
+     */
     public static function pendingResponse(): ?array
     {
-        return self::$response;
+        return self::$lastResponse;
+    }
+
+    /** @internal used by the usleep() stub below */
+    public static function recordUsleepCall(int $microseconds): void
+    {
+        self::$usleepCalls[] = $microseconds;
     }
 }
 
@@ -152,14 +195,25 @@ function curl_exec($ch)
         return false;
     }
 
+    $response = CurlStub::nextResponse();
+
     $headerFunction = CurlStub::headerFunction();
     if ($headerFunction !== null) {
-        foreach (CurlStub::pendingResponse()['headers'] ?? [] as $name => $value) {
+        foreach ($response['headers'] ?? [] as $name => $value) {
             $headerFunction($ch, "{$name}: {$value}\r\n");
         }
     }
 
-    return CurlStub::pendingResponse()['body'] ?? '';
+    return $response['body'] ?? '';
+}
+
+// Shadows the global usleep() the same way the curl_* functions above
+// shadow theirs (see this file's own docblock) -- TaxLane::post()'s retry
+// loop calls usleep() unqualified, so tests assert it was called with the
+// expected microsecond value instead of actually waiting.
+function usleep(int $microseconds): void
+{
+    CurlStub::recordUsleepCall($microseconds);
 }
 
 function curl_error($ch): string

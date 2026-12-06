@@ -280,6 +280,94 @@ final class TaxLaneTest extends TestCase
         }
     }
 
+    public function testA429FollowedByA200RetriesOnceAndReturnsTheSecondAttemptsData(): void
+    {
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), ['Retry-After' => '2']);
+        CurlStub::respond(200, json_encode(['payeTax' => 123]));
+
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame(['payeTax' => 123], $response['data']);
+        $this->assertSame([2_000_000], CurlStub::usleepCalls());
+    }
+
+    public function testTwoConsecutive429sThrowAfterTheSecondAttemptWithoutARetryAfterThat(): void
+    {
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), [
+            'Retry-After' => '1',
+            'X-RateLimit-Remaining' => '0',
+        ]);
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), [
+            'Retry-After' => '3',
+            'X-RateLimit-Remaining' => '0',
+        ]);
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneRateLimitException to be thrown.');
+        } catch (TaxLaneRateLimitException $exception) {
+            $this->assertSame(3, $exception->getRetryAfter());
+            $this->assertSame(['limit' => 50, 'remaining' => 0, 'reset' => 1_757_750_400], $exception->getRateLimit());
+        }
+
+        // Only one retry attempted -- a single usleep() call for the first
+        // 429, not a second one for the (never made) third attempt.
+        $this->assertSame([1_000_000], CurlStub::usleepCalls());
+    }
+
+    public function testA429WithARetryAfterOverFiveSecondsIsCappedAtFiveSeconds(): void
+    {
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), ['Retry-After' => '30']);
+        CurlStub::respond(200, '{}');
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame([5_000_000], CurlStub::usleepCalls());
+    }
+
+    public function testA429FollowedByA500ThrowsTheFiveHundredImmediatelyWithoutARetryAfterThat(): void
+    {
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), ['Retry-After' => '1']);
+        CurlStub::respond(500, json_encode(['error' => 'Internal Server Error']));
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertNotInstanceOf(TaxLaneRateLimitException::class, $exception);
+            $this->assertSame(500, $exception->getCode());
+        }
+
+        // The loop only special-cases TaxLaneRateLimitException -- the 500
+        // propagates straight out of the first retry attempt, no second one.
+        $this->assertSame([1_000_000], CurlStub::usleepCalls());
+    }
+
+    /** @dataProvider firstResponseStatusesThatMustNotRetry */
+    public function testANonRateLimitedFirstResponseNeverCallsUsleep(int $status, string $body): void
+    {
+        CurlStub::respond($status, $body);
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+        } catch (TaxLaneApiException $exception) {
+            // Expected for the 400/500 cases -- the point of this test is
+            // the usleep() assertion below, not the exception itself.
+        }
+
+        $this->assertSame([], CurlStub::usleepCalls());
+    }
+
+    /** @return array<string, array{0: int, 1: string}> */
+    public static function firstResponseStatusesThatMustNotRetry(): array
+    {
+        return [
+            '200' => [200, '{}'],
+            '400' => [400, json_encode(['error' => 'grossAnnualIncome is required and must be a number'])],
+            '500' => [500, json_encode(['error' => 'Internal Server Error'])],
+        ];
+    }
+
     public function testACurlFailureThrowsTaxLaneConnectionExceptionSpecifically(): void
     {
         CurlStub::fail('Could not resolve host: api.taxlane.ng');

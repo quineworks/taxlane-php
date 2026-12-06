@@ -339,18 +339,53 @@ final class TaxLane
         return self::post('/v1/capital-allowances', $body, $baseUrl);
     }
 
+    // 1 retry => at most 2 attempts total; see post()'s docblock.
+    private const MAX_RETRIES = 1;
+
+    // Caps the wait even if a 429's Retry-After asks for longer -- same
+    // "don't hang the calling process forever" reasoning as the hardcoded
+    // cURL timeouts below.
+    private const MAX_RETRY_WAIT_SECONDS = 5;
+
     /**
-     * No retries/auth -- the API has none of those to work around (see the
-     * spec's "Explicit non-goals"). A connect/read timeout is hardcoded
-     * below (docs/product/php-sdk-exception-hierarchy-and-timeouts.md) --
-     * no public config surface, same posture as the rest of this SDK. A
-     * network/DNS/TLS failure throws TaxLaneConnectionException, wrapping
-     * curl's own error rather than swallowing it.
+     * No auth, no configurable retry/backoff -- the API has no auth to
+     * work around and this SDK has no config surface (see the spec's
+     * "Explicit non-goals"). A connect/read timeout is hardcoded below
+     * (docs/product/php-sdk-exception-hierarchy-and-timeouts.md).
+     *
+     * Retries exactly once on a 429, honoring Retry-After (capped at
+     * MAX_RETRY_WAIT_SECONDS, defaulting to 1s if the header is somehow
+     * absent) -- safe to do automatically because every endpoint this SDK
+     * calls is a pure, side-effect-free calculation (taxlane-php#41,
+     * docs/product/php-sdk-auto-retry-429.md in that mirror repo). Any
+     * other status, or a TaxLaneConnectionException, still throws
+     * immediately, unchanged.
      *
      * @param array<string, mixed> $body
      * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
      */
     private static function post(string $path, array $body, ?string $baseUrl): array
+    {
+        $attempt = 0;
+        while (true) {
+            try {
+                return self::attempt($path, $body, $baseUrl);
+            } catch (TaxLaneRateLimitException $e) {
+                if ($attempt >= self::MAX_RETRIES) {
+                    throw $e;
+                }
+                $attempt++;
+                $wait = min($e->getRetryAfter() ?? 1, self::MAX_RETRY_WAIT_SECONDS);
+                usleep($wait * 1_000_000);
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     */
+    private static function attempt(string $path, array $body, ?string $baseUrl): array
     {
         $url = ($baseUrl ?? self::API_BASE_URL) . $path;
         $json = json_encode($body, JSON_THROW_ON_ERROR);

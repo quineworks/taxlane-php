@@ -326,8 +326,10 @@ anything the SDK itself threw, API or network:
 - `TaxLane\TaxLaneApiException` — any non-200 API response. `getCode()` is
   the HTTP status, `getMessage()` is the API's `error` string.
 - `TaxLane\TaxLaneRateLimitException` — a `TaxLaneApiException` subtype,
-  thrown specifically on a `429`. Catch this instead of checking
-  `getCode() === 429` when you want to special-case rate limiting:
+  thrown specifically on a `429`. A `429` is retried once automatically
+  before this exception is thrown — see [Limits](#limits). Catch this
+  instead of checking `getCode() === 429` when you want to special-case
+  rate limiting:
 
   ```php
   use TaxLane\TaxLane;
@@ -390,8 +392,12 @@ recommended way to catch it.
 
 No API key required, no daily cap. The underlying API is limited to 50
 requests/second (100 burst) at the shared Gateway level to keep the service
-available for everyone — this SDK does no client-side retry/backoff, since
-there's no rate limit to work around on a per-caller basis.
+available for everyone. Every calculator endpoint is a pure, side-effect-free
+calculation, so this SDK automatically retries once on a `429`, waiting
+however long the response's `Retry-After` header says (capped at 5 seconds)
+before retrying — if the second attempt is also rate-limited,
+`TaxLaneRateLimitException` is thrown as before. Any other error status
+(including a `5xx`) still throws on the first attempt, unchanged.
 
 ## Distribution
 

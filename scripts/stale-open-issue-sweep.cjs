@@ -9,12 +9,17 @@
 // is fixture-tested by `scripts/test-stale-open-issue-sweep.cjs`.
 //
 // The CEO hard rule this sweep mechanically enforces (docs/ARCHITECTURE.md's
-// "Scheduled wakes" section, restated 2026-11-26): "no agent may open, or
-// leave open, a ticket that isn't being actively worked" -- every open
-// ticket must be actively worked, carry a live scheduled wake/commitment,
-// sit under a `tracking-parent-hold` with real open sub-issues, or be a
-// genuine CEO-only blocker. Anything else that's gone idle >2h is either
-// re-dispatched or scheduled-and-closed.
+// "Scheduled wakes" section, restated 2026-11-26, escalated to permanent/
+// highest-priority by platform#4994): "no agent may open, or leave open, a
+// ticket that isn't being actively worked" -- every open ticket must be
+// actively worked, carry a live scheduled wake/commitment, or be a genuine
+// CEO-only blocker. An open `tracking-parent-hold` parent with real open
+// sub-issues no longer gets an indefinite pass either (platform#4994): past
+// this sweep's own 2h idle bar it's migrated onto the event-driven
+// `quineworks-tracking-parent-watches` watch instead of staying open, same
+// as every new tracking parent is filed from the start
+// (`agent/bin/file-tracking-parent`). Anything else that's gone idle >2h is
+// either re-dispatched or scheduled-and-closed.
 const { decideClose } = require('./tracking-parent-auto-closer.cjs');
 
 // isStale({ lastActivityAt, now, thresholdMs }) -> bool
@@ -124,9 +129,24 @@ function decideStaleAction({
         reason: `tracking-parent-hold's own DoD is genuinely met despite the hold: ${closeDecision.reason}`,
       };
     }
+    // platform#4994 (CEO directive, permanent, highest priority): an open
+    // tracking-parent-hold parent with real open sub-issues used to get an
+    // unconditional, indefinite skip here -- which is exactly the banned
+    // "open ticket as the wait mechanism" pattern, just with a slower
+    // trigger than this sweep's own 2h bar. It's no longer tolerated past
+    // that bar even for this legacy shape: instead of skipping forever,
+    // this migrates the parent onto the event-driven watch
+    // (`quineworks-tracking-parent-watches`, infra/tracking_parent_watches.tf)
+    // that every NEW tracking parent is filed with from the start
+    // (`agent/bin/file-tracking-parent`) -- closing it now is not
+    // premature, since the parent was never the thing actually blocking
+    // the sub-issues; they keep being tracked/worked independently either
+    // way, and `tracking_parent_watch_resolver` nudges the owning role the
+    // moment they're all genuinely closed.
     return {
-      action: 'skip-held-open-subissues',
-      reason: `tracking-parent-hold present with real open sub-issues: ${closeDecision.reason}`,
+      action: 'migrate-to-event-watch',
+      reason: `tracking-parent-hold present with real open sub-issues, idle >2h -- migrating off the ` +
+        `open-ticket-as-wait-mechanism pattern per platform#4994: ${closeDecision.reason}`,
     };
   }
 

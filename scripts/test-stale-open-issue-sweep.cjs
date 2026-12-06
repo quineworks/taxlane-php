@@ -80,14 +80,14 @@ test('decideStaleAction: needs-ceo-decision, no live wake -> skip-ceo-blocker', 
   assert.equal(result.action, 'skip-ceo-blocker');
 });
 
-test('decideStaleAction: tracking-parent-hold, real open sub-issues -> skip-held-open-subissues', () => {
+test('decideStaleAction: tracking-parent-hold, real open sub-issues -> migrate-to-event-watch (platform#4994)', () => {
   const result = decideStaleAction({
     hasLiveWake: false,
     hasCeoBlockerLabel: false,
     hasHoldLabel: true,
     subIssues: [{ number: 1, state: 'open' }, { number: 2, state: 'closed' }],
   });
-  assert.equal(result.action, 'skip-held-open-subissues');
+  assert.equal(result.action, 'migrate-to-event-watch');
 });
 
 test('decideStaleAction: tracking-parent-hold, every sub-issue closed -> self-heal-close (hold yields to DoD)', () => {
@@ -168,5 +168,5 @@ test('decideStaleAction: tracking-parent-hold takes precedence over a blocked la
     subIssues: [{ number: 1, state: 'open' }],
     recentComments: [],
   });
-  assert.equal(result.action, 'skip-held-open-subissues');
+  assert.equal(result.action, 'migrate-to-event-watch');
 });

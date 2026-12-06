@@ -79,14 +79,31 @@ function findResumeCondition(comments) {
 // is idle (isStale() above) before calling this -- every branch here
 // assumes that's already true.
 //
-// hasLiveWake: true if EventBridge already has a live schedule watching
-//   this issue.
-// hasHoldLabel: carries `tracking-parent-hold`.
-// subIssues, expectedTotal: same shape decideClose() already takes, only
-//   consulted when hasHoldLabel.
+// hasHoldLabel: carries `tracking-parent-hold`, checked as the outermost
+//   branch -- before hasLiveWake is ever consulted. tax-lane#3439
+//   (2026-12-06): a held legacy parent that self-renewed a wake on itself
+//   every recheck used to short-circuit on hasLiveWake and never reach
+//   this DoD re-check, letting it sit open+held indefinitely. A hold's own
+//   DoD must be re-evaluated regardless of any wake on the parent itself.
+//   hasCeoBlockerLabel is still checked FIRST within this branch (see
+//   below), so a genuine CEO blocker on a held parent wins before the DoD
+//   re-check ever runs.
 // hasCeoBlockerLabel: carries `needs-ceo-decision` -- a legitimate
 //   non-stale state (the CEO hard rule's own stated exception), not
-//   something this sweep second-guesses.
+//   something this sweep second-guesses. Consulted twice, deliberately
+//   (not a flat reorder, see tax-lane#3439 PR review): once inside the
+//   hasHoldLabel branch, before the DoD re-check, so a CEO blocker always
+//   wins over a hold's own DoD check even on a parent that also carries
+//   tracking-parent-hold; and again after hasHoldLabel/hasLiveWake for the
+//   non-held case, where hasLiveWake still wins (unchanged, pre-existing
+//   behavior -- a live wake already has this covered either way).
+// subIssues, expectedTotal: same shape decideClose() already takes, only
+//   consulted when hasHoldLabel and not hasCeoBlockerLabel.
+// hasLiveWake: true if EventBridge already has a live schedule watching
+//   this issue -- consulted only once hasHoldLabel is false (a hold
+//   either resolves on its own CEO-blocker/DoD check, or migrates off the
+//   wait-on-a-wake pattern entirely per platform#4994, so it never falls
+//   through to this check).
 // hasBlockedLabel: carries `blocked`.
 // recentComments: the issue's most recent 5 comments, each `{ body,
 //   created_at }` -- only consulted when hasBlockedLabel (and none of the
@@ -100,22 +117,30 @@ function decideStaleAction({
   hasBlockedLabel,
   recentComments,
 }) {
-  if (hasLiveWake) {
-    return { action: 'skip-wake-covered', reason: 'A live scheduled wake already watches this issue.' };
-  }
-
-  if (hasCeoBlockerLabel) {
-    return {
-      action: 'skip-ceo-blocker',
-      reason: 'needs-ceo-decision is present -- a genuine CEO-only blocker, not idle neglect.',
-    };
-  }
-
   if (hasHoldLabel) {
-    // Ask "is the DoD met" independent of the hold itself (hasHoldLabel:
-    // false), same as tracking-parent-hold-guard.cjs's decideRemediation()
-    // already does -- #4963's "make tracking-parent-hold yield to this
-    // sweep's DoD check" requirement.
+    // Checked as the outermost branch, before hasLiveWake -- tax-lane#3439
+    // (2026-12-06): a held legacy parent that kept rescheduling a wake on
+    // itself (instead of migrating onto the event-driven
+    // tracking-parent-hold watch) used to short-circuit on `hasLiveWake`
+    // and never reach the DoD check below, letting it sit open+held
+    // indefinitely past this sweep's own 2h bar. A hold always needs its
+    // DoD re-checked regardless of any wake on the parent itself.
+    //
+    // hasCeoBlockerLabel is checked FIRST here, though, not moved past --
+    // a genuine CEO blocker still wins over a hold's own DoD re-check
+    // (PR review on the tax-lane#3439 fix: moving hasHoldLabel ahead of
+    // hasLiveWake must not also move it ahead of hasCeoBlockerLabel).
+    if (hasCeoBlockerLabel) {
+      return {
+        action: 'skip-ceo-blocker',
+        reason: 'needs-ceo-decision is present -- a genuine CEO-only blocker, not idle neglect, even on a held ' +
+          'tracking parent.',
+      };
+    }
+    // Ask "is the DoD met" independent of the hold itself
+    // (hasHoldLabel: false), same as tracking-parent-hold-guard.cjs's
+    // decideRemediation() already does -- #4963's "make tracking-parent-
+    // hold yield to this sweep's DoD check" requirement.
     const closeDecision = decideClose(subIssues, false, expectedTotal);
     if (/cannot be trusted as complete/.test(closeDecision.reason)) {
       return {
@@ -147,6 +172,17 @@ function decideStaleAction({
       action: 'migrate-to-event-watch',
       reason: `tracking-parent-hold present with real open sub-issues, idle >2h -- migrating off the ` +
         `open-ticket-as-wait-mechanism pattern per platform#4994: ${closeDecision.reason}`,
+    };
+  }
+
+  if (hasLiveWake) {
+    return { action: 'skip-wake-covered', reason: 'A live scheduled wake already watches this issue.' };
+  }
+
+  if (hasCeoBlockerLabel) {
+    return {
+      action: 'skip-ceo-blocker',
+      reason: 'needs-ceo-decision is present -- a genuine CEO-only blocker, not idle neglect.',
     };
   }
 

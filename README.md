@@ -55,6 +55,24 @@ parsed JSON response as a plain associative array, not a generated class/DTO
 the ceiling that request was measured against (see
 [Rate limits](#rate-limits)).
 
+<details>
+<summary>Contents</summary>
+
+- [Install](#install)
+- [Quickstart](#quickstart)
+- [Endpoints](#endpoints)
+- [Response shape](#response-shape)
+- [Errors](#errors)
+- [Timeouts](#timeouts)
+- [User-Agent](#user-agent)
+- [Rate limits](#rate-limits)
+- [Limits](#limits)
+- [Testing](#testing)
+- [Distribution](#distribution)
+- [License](#license)
+
+</details>
+
 ## Install
 
 ```sh

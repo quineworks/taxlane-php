@@ -1,0 +1,31 @@
+# platform#4907: CI coverage for `decideIssueClose()`'s fixture test
+# (`scripts/test-merged-issue-sweep.cjs`). Same shape as
+# tracking-parent-auto-closer-test.yml — path-filtered so it only fires on
+# a PR actually touching the pure logic, its test, or the live workflow
+# that wires it up.
+name: merged-issue-sweep-test
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+    paths:
+      - "scripts/merged-issue-sweep.cjs"
+      - "scripts/test-merged-issue-sweep.cjs"
+      - "scripts/merged-issue-sweep-run.cjs"
+      - ".github/workflows/merged-issue-sweep.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merged-issue-sweep-test-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ondemand-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run decideIssueClose() fixture tests
+        run: node scripts/test-merged-issue-sweep.cjs

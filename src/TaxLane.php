@@ -70,6 +70,48 @@ final class TaxLane
         // Static-only facade -- no instance state, see class docblock.
     }
 
+    /** @var string|null null means no global override is configured; see setBaseUrl(). */
+    private static ?string $configuredBaseUrl = null;
+
+    /**
+     * Sets a global base-URL override applied to every subsequent call --
+     * takes precedence over the TAXLANE_BASE_URL environment variable, but
+     * still loses to an explicit per-call $baseUrl argument. Pass null to
+     * clear it, falling back to TAXLANE_BASE_URL / self::API_BASE_URL
+     * again. Useful for an application bootstrap (a Laravel
+     * AppServiceProvider::boot()) or a test suite's setUp() that wants to
+     * point every call at a staging/local API without threading $baseUrl
+     * through every call site -- see README.md's "Base URL" section.
+     */
+    public static function setBaseUrl(?string $baseUrl): void
+    {
+        self::$configuredBaseUrl = $baseUrl;
+    }
+
+    /**
+     * Resolves the base URL for one call, highest precedence first: the
+     * explicit per-call $baseUrl argument, self::$configuredBaseUrl (set
+     * via setBaseUrl()), the TAXLANE_BASE_URL environment variable (read
+     * fresh via getenv() on every call, never cached, so a test's
+     * putenv() takes effect immediately), then self::API_BASE_URL. Shared
+     * by attempt() (single request) and runWave() (calculateMany()'s
+     * batched path) so both honor the same precedence.
+     */
+    private static function resolveBaseUrl(?string $explicit): string
+    {
+        if ($explicit !== null) {
+            return $explicit;
+        }
+        if (self::$configuredBaseUrl !== null) {
+            return self::$configuredBaseUrl;
+        }
+        $env = getenv('TAXLANE_BASE_URL');
+        if ($env !== false && $env !== '') {
+            return $env;
+        }
+        return self::API_BASE_URL;
+    }
+
     /**
      * Calculates PAYE tax exactly the way POST /v1/paye does. Only
      * `grossAnnualIncome` is required -- every other field defaults to 0.
@@ -692,7 +734,7 @@ final class TaxLane
      */
     private static function runWave(string $path, array $wave, ?string $baseUrl): array
     {
-        $url = ($baseUrl ?? self::API_BASE_URL) . $path;
+        $url = self::resolveBaseUrl($baseUrl) . $path;
         $mh = curl_multi_init();
         /** @var array<int|string, array{item: BatchItem, headers: array<string, string>}> */
         $byHandle = [];
@@ -1035,7 +1077,7 @@ final class TaxLane
      */
     private static function attempt(string $path, array $body, ?string $baseUrl): array
     {
-        $url = ($baseUrl ?? self::API_BASE_URL) . $path;
+        $url = self::resolveBaseUrl($baseUrl) . $path;
         $json = json_encode($body, JSON_THROW_ON_ERROR);
 
         /** @var array<string, string> $responseHeaders keyed by lowercase header name */

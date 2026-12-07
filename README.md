@@ -60,6 +60,7 @@ the ceiling that request was measured against (see
 
 - [Install](#install)
 - [Quickstart](#quickstart)
+- [Base URL](#base-url)
 - [Endpoints](#endpoints)
 - [Response shape](#response-shape)
 - [Errors](#errors)
@@ -111,6 +112,23 @@ try {
     echo $e->getCode() . ' ' . $e->getMessage(); // 400 "grossAnnualIncome is required and must be a number"
     echo $e->getRetryAfter(); // seconds to wait before retrying, only non-null on a 429
 }
+```
+
+## Base URL
+
+Every method's optional trailing `$baseUrl` argument always wins when
+passed. Without it, this SDK checks, in order: `TaxLane::setBaseUrl()`
+(if called), then the `TAXLANE_BASE_URL` environment variable, then
+`https://api.taxlane.ng`. Set `TAXLANE_BASE_URL` in your `.env` (Laravel,
+Docker, or any 12-factor-style setup) to point every call at a
+local/staging API without touching a single call site:
+
+```php
+use TaxLane\TaxLane;
+
+TaxLane::setBaseUrl('http://localhost:3000'); // e.g. in a test's setUp()
+TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]); // hits localhost
+TaxLane::setBaseUrl(null); // back to TAXLANE_BASE_URL / production default
 ```
 
 ## Endpoints

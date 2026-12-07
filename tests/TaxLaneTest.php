@@ -19,6 +19,8 @@ final class TaxLaneTest extends TestCase
     {
         CurlStub::reset();
         TaxLane::resetFake();
+        TaxLane::setBaseUrl(null);
+        putenv('TAXLANE_BASE_URL');
     }
 
     /**
@@ -1038,5 +1040,102 @@ final class TaxLaneTest extends TestCase
             $this->assertInstanceOf(TaxLaneApiException::class, $result);
             $this->assertSame(500, $result->getCode());
         }
+    }
+
+    public function testWithNoSetBaseUrlNoEnvVarNoExplicitArgumentTheDefaultIsUnchanged(): void
+    {
+        CurlStub::respond(200, '{}');
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertStringStartsWith(TaxLane::API_BASE_URL, CurlStub::request()['url']);
+    }
+
+    public function testAnExplicitBaseUrlArgumentWinsOverSetBaseUrlEvenWhenBothAreSet(): void
+    {
+        CurlStub::respond(200, '{}');
+        TaxLane::setBaseUrl('http://configured.example');
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000], 'http://explicit.example');
+
+        $this->assertSame('http://explicit.example/v1/paye', CurlStub::request()['url']);
+    }
+
+    public function testSetBaseUrlIsUsedWhenNoExplicitArgumentIsPassed(): void
+    {
+        CurlStub::respond(200, '{}');
+        TaxLane::setBaseUrl('http://staging.example');
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame('http://staging.example/v1/paye', CurlStub::request()['url']);
+    }
+
+    public function testSetBaseUrlWinsOverTheEnvVarWhenNoExplicitArgumentIsPassed(): void
+    {
+        CurlStub::respond(200, '{}');
+        putenv('TAXLANE_BASE_URL=http://env.example');
+        TaxLane::setBaseUrl('http://staging.example');
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame('http://staging.example/v1/paye', CurlStub::request()['url']);
+    }
+
+    public function testTheEnvVarIsUsedWhenNoSetBaseUrlAndNoExplicitArgumentArePresent(): void
+    {
+        CurlStub::respond(200, '{}');
+        putenv('TAXLANE_BASE_URL=http://ci.internal');
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame('http://ci.internal/v1/paye', CurlStub::request()['url']);
+    }
+
+    public function testSetBaseUrlNullClearsTheOverrideBackToTheProductionDefault(): void
+    {
+        CurlStub::respond(200, '{}');
+        TaxLane::setBaseUrl('http://staging.example');
+        TaxLane::setBaseUrl(null);
+
+        TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame(TaxLane::API_BASE_URL . '/v1/paye', CurlStub::request()['url']);
+    }
+
+    public function testCalculateManysBatchedPathInheritsASetBaseUrlOverrideWithNoMethodSpecificChanges(): void
+    {
+        CurlStub::respond(200, json_encode(['net' => 100, 'vat' => 7, 'gross' => 107]));
+        TaxLane::setBaseUrl('http://staging.example');
+
+        TaxLane::calculateMany('calculateVat', [['amount' => 100, 'mode' => 'exclusive']]);
+
+        $this->assertSame('http://staging.example/v1/vat', CurlStub::request()['url']);
+    }
+
+    public function testCalculatePayrollBatchsChunkedPathInheritsASetBaseUrlOverrideWithNoMethodSpecificChanges(): void
+    {
+        CurlStub::respond(200, json_encode(['results' => array_fill(0, 1_000, ['taxableIncome' => 1])]));
+        CurlStub::respond(200, json_encode(['results' => [['taxableIncome' => 1]]]));
+        TaxLane::setBaseUrl('http://staging.example');
+
+        $employees = array_fill(0, 1_001, ['grossAnnualIncome' => 6_000_000]);
+        TaxLane::calculatePayrollBatch(['employees' => $employees]);
+
+        foreach (CurlStub::requests() as $request) {
+            $this->assertStringStartsWith('http://staging.example', $request['url']);
+        }
+    }
+
+    public function testFakeModeIsEntirelyUnaffectedByASetBaseUrlOrEnvVarOverride(): void
+    {
+        putenv('TAXLANE_BASE_URL=http://env.example');
+        TaxLane::setBaseUrl('http://staging.example');
+        TaxLane::fake(['calculateVat' => ['net' => 100, 'vat' => 7, 'gross' => 107]]);
+
+        $response = TaxLane::calculateVat(['amount' => 100, 'mode' => 'exclusive']);
+
+        $this->assertSame(['net' => 100, 'vat' => 7, 'gross' => 107], $response['data']);
+        $this->assertNull(CurlStub::request());
     }
 }

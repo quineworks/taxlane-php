@@ -1,0 +1,35 @@
+# platform#4906: `scripts/test-issue-close-enforcer.cjs` pins the
+# `decideMultiPrFlag()`/`extractReferencedCandidates()` reference
+# implementation `issue-close-enforcer.yml` depends on for its multi-PR/
+# cross-repo flag path — same gap `closing-keyword-utils-test.yml` and
+# `tracking-parent-auto-closer-test.yml` closed for their own pinned
+# modules (nothing ran these in CI before). Path-filtered so it only fires
+# on PRs actually touching the pinned module, its test, or the live glue
+# that requires it.
+name: issue-close-enforcer-test
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+    paths:
+      - "scripts/issue-close-enforcer.cjs"
+      - "scripts/test-issue-close-enforcer.cjs"
+      - "scripts/issue-close-enforcer-run.cjs"
+      - "scripts/closing-keyword-utils.cjs"
+      - ".github/workflows/issue-close-enforcer.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: issue-close-enforcer-test-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ondemand-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run decideMultiPrFlag()/extractReferencedCandidates() fixture tests
+        run: node --test scripts/test-issue-close-enforcer.cjs

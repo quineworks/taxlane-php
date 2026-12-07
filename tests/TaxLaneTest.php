@@ -635,6 +635,140 @@ final class TaxLaneTest extends TestCase
         }
     }
 
+    public function testExactlyOneThousandEmployeesMakesASingleRequestRegressionBoundary(): void
+    {
+        $employees = array_fill(0, 1_000, ['grossAnnualIncome' => 6_000_000]);
+        $results = array_map(static fn (int $i): array => ['taxableIncome' => $i], range(0, 999));
+        CurlStub::respond(200, json_encode(['results' => $results]));
+
+        $response = TaxLane::calculatePayrollBatch(['employees' => $employees]);
+
+        $this->assertCount(1, CurlStub::requests());
+        $this->assertSame(['employees' => $employees], json_decode(CurlStub::requests()[0]['body'], true));
+        $this->assertSame($results, $response['data']['results']);
+    }
+
+    public function testFifteenHundredEmployeesMakesExactlyTwoRequestsAndStitchesResultsInOrder(): void
+    {
+        $employees = array_map(static fn (int $i): array => ['grossAnnualIncome' => $i], range(0, 1_499));
+        $firstChunkResults = array_map(static fn (int $i): array => ['taxableIncome' => $i], range(0, 999));
+        $secondChunkResults = array_map(static fn (int $i): array => ['taxableIncome' => $i], range(1_000, 1_499));
+
+        CurlStub::respond(200, json_encode(['results' => $firstChunkResults]));
+        CurlStub::respond(200, json_encode(['results' => $secondChunkResults]));
+
+        $response = TaxLane::calculatePayrollBatch(['employees' => $employees]);
+
+        $requests = CurlStub::requests();
+        $this->assertCount(2, $requests);
+        $this->assertSame(['employees' => array_slice($employees, 0, 1_000)], json_decode($requests[0]['body'], true));
+        $this->assertSame(['employees' => array_slice($employees, 1_000, 500)], json_decode($requests[1]['body'], true));
+        $this->assertSame(array_merge($firstChunkResults, $secondChunkResults), $response['data']['results']);
+    }
+
+    public function testTwentyFiveHundredEmployeesMakesExactlyThreeRequestsAndStitchesResultsInOrder(): void
+    {
+        $employees = array_map(static fn (int $i): array => ['grossAnnualIncome' => $i], range(0, 2_499));
+        $expectedResults = array_map(static fn (int $i): array => ['taxableIncome' => $i], range(0, 2_499));
+
+        CurlStub::respond(200, json_encode(['results' => array_slice($expectedResults, 0, 1_000)]));
+        CurlStub::respond(200, json_encode(['results' => array_slice($expectedResults, 1_000, 1_000)]));
+        CurlStub::respond(200, json_encode(['results' => array_slice($expectedResults, 2_000, 500)]));
+
+        $response = TaxLane::calculatePayrollBatch(['employees' => $employees]);
+
+        $this->assertCount(3, CurlStub::requests());
+        $this->assertSame($expectedResults, $response['data']['results']);
+    }
+
+    public function testAChunkLocalValidationErrorIsRewrittenToTheCallersOriginalIndex(): void
+    {
+        $employees = array_map(static fn (int $i): array => ['grossAnnualIncome' => $i], range(0, 2_499));
+
+        CurlStub::respond(200, json_encode(['results' => array_fill(0, 1_000, ['taxableIncome' => 0])]));
+        CurlStub::respond(400, json_encode(['error' => 'employees[3].grossAnnualIncome is required and must be a number']));
+
+        try {
+            TaxLane::calculatePayrollBatch(['employees' => $employees]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertSame(
+                'employees[1003].grossAnnualIncome is required and must be a number',
+                $exception->getMessage()
+            );
+            $this->assertSame(400, $exception->getCode());
+        }
+
+        // The whole call is all-or-nothing -- the third chunk never gets a
+        // chance once the second one 400s.
+        $this->assertCount(2, CurlStub::requests());
+    }
+
+    public function testATaxLaneConnectionExceptionOnAnyChunkPropagatesUnmodified(): void
+    {
+        $employees = array_map(static fn (int $i): array => ['grossAnnualIncome' => $i], range(0, 1_499));
+
+        CurlStub::respond(200, json_encode(['results' => array_fill(0, 1_000, ['taxableIncome' => 0])]));
+        CurlStub::fail('Could not resolve host: api.taxlane.ng');
+
+        $this->expectException(TaxLaneConnectionException::class);
+        $this->expectExceptionMessage('TaxLane request failed: Could not resolve host: api.taxlane.ng');
+
+        TaxLane::calculatePayrollBatch(['employees' => $employees]);
+    }
+
+    public function testAChunkedCallsRateLimitReflectsTheLastChunksReadingNotTheFirsts(): void
+    {
+        $employees = array_map(static fn (int $i): array => ['grossAnnualIncome' => $i], range(0, 1_499));
+
+        CurlStub::respond(200, json_encode(['results' => array_fill(0, 1_000, ['taxableIncome' => 0])]), [
+            'X-RateLimit-Limit' => '50',
+            'X-RateLimit-Remaining' => '30',
+            'X-RateLimit-Reset' => '1757750400',
+        ]);
+        CurlStub::respond(200, json_encode(['results' => array_fill(0, 500, ['taxableIncome' => 0])]), [
+            'X-RateLimit-Limit' => '50',
+            'X-RateLimit-Remaining' => '29',
+            'X-RateLimit-Reset' => '1757750461',
+        ]);
+
+        $response = TaxLane::calculatePayrollBatch(['employees' => $employees]);
+
+        $this->assertSame(['limit' => 50, 'remaining' => 29, 'reset' => 1_757_750_461], $response['rateLimit']);
+    }
+
+    public function testZeroOrOneEmployeesMakesASingleRequestUnchangedFromToday(): void
+    {
+        CurlStub::respond(200, json_encode(['results' => []]));
+        TaxLane::calculatePayrollBatch(['employees' => []]);
+        $this->assertCount(1, CurlStub::requests());
+
+        CurlStub::reset();
+        CurlStub::respond(200, json_encode(['results' => [['taxableIncome' => 1]]]));
+        $response = TaxLane::calculatePayrollBatch(['employees' => [['grossAnnualIncome' => 6_000_000]]]);
+
+        $this->assertCount(1, CurlStub::requests());
+        $this->assertSame([['taxableIncome' => 1]], $response['data']['results']);
+    }
+
+    public function testA429OnTheFirstChunkRetriesSuccessfullyAndComposesWithTheSecondChunk(): void
+    {
+        $employees = array_map(static fn (int $i): array => ['grossAnnualIncome' => $i], range(0, 1_499));
+
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), ['Retry-After' => '1']);
+        CurlStub::respond(200, json_encode(['results' => array_fill(0, 1_000, ['taxableIncome' => 0])]));
+        CurlStub::respond(200, json_encode(['results' => array_fill(0, 500, ['taxableIncome' => 1])]));
+
+        $response = TaxLane::calculatePayrollBatch(['employees' => $employees]);
+
+        // Chunk 1 took two attempts (429 then 200, the existing per-chunk
+        // 429 retry budget); chunk 2 succeeded first try -- proving
+        // chunking composes with the existing retry loop rather than
+        // bypassing it.
+        $this->assertSame([1_000_000], CurlStub::usleepCalls());
+        $this->assertCount(1_500, $response['data']['results']);
+    }
+
     public function testFakeReturnsTheConfiguredDataWithASynthesizedRateLimitAndMakesNoNetworkCall(): void
     {
         TaxLane::fake(['calculatePaye' => ['payeTax' => 1]]);

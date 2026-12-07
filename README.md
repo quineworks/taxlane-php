@@ -171,6 +171,13 @@ exactly what `calculatePaye($employees[i])` would return, in the same
 order. An invalid item throws with an `employees[i].`-prefixed message;
 there's no partial-success mode.
 
+**More than 1,000 employees?** Pass as many as you have — this SDK
+transparently splits anything over 1,000 into multiple sequential
+requests and stitches the results back into one `results` array in the
+original order. An invalid item's `employees[i].`-prefixed error index
+always refers to its position in your original array, not its position
+within whichever chunk this SDK sent it in.
+
 ### `calculateVat`
 
 ```php

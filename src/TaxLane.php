@@ -89,19 +89,83 @@ final class TaxLane
     }
 
     /**
-     * Calculates PAYE for up to 1,000 employees in one request --
-     * `results[i]` is exactly what calculatePaye() would return for
-     * `employees[i]`, in the same order. An invalid item 400s the whole
-     * batch, prefixed `employees[i].` so you can find the failing row;
-     * there is no partial-success mode.
+     * Calculates PAYE for any number of employees -- `results[i]` is
+     * exactly what calculatePaye() would return for `employees[i]`, in the
+     * same order, regardless of how many requests it took server-side. An
+     * invalid item throws, prefixed `employees[i].` (always your original
+     * array's index, not a chunk-local one) so you can find the failing
+     * row; there is no partial-success mode.
      *
-     * @param array{employees: array<int, array<string, mixed>>} $input
+     * More than self::MAX_PAYROLL_BATCH_SIZE employees are transparently
+     * split into sequential self::MAX_PAYROLL_BATCH_SIZE-sized requests
+     * and stitched back into one `results` array -- the API itself rejects
+     * a single request over that size outright (tax-lane:backend/src/
+     * api-lambda.ts, docs/product/php-sdk-payroll-batch-auto-chunking.md
+     * in the taxlane-php mirror). `rateLimit` reflects the last chunk's
+     * reading; a `rateLimit` has no single meaning across several
+     * requests. Each chunk gets its own independent 429/5xx/connection
+     * retry budget via the unchanged post() below. A ≤self::
+     * MAX_PAYROLL_BATCH_SIZE call takes the exact same single-request path
+     * as before this method existed -- byte-for-byte unchanged.
+     *
+     * @param array{employees?: array<int, array<string, mixed>>} $input
      * @return array{data: array{results: list<TaxLanePayeResult>}, rateLimit: array{limit: int, remaining: int, reset: int}}
      * @throws TaxLaneApiException on a non-200 response.
      */
     public static function calculatePayrollBatch(array $input, ?string $baseUrl = null): array
     {
-        return self::post('/v1/payroll/batch', $input, $baseUrl);
+        $employees = $input['employees'] ?? [];
+        if (count($employees) <= self::MAX_PAYROLL_BATCH_SIZE) {
+            return self::post('/v1/payroll/batch', $input, $baseUrl);
+        }
+
+        $results = [];
+        $rateLimit = null;
+        foreach (array_chunk($employees, self::MAX_PAYROLL_BATCH_SIZE, true) as $chunk) {
+            $offset = (int) array_key_first($chunk);
+            try {
+                $response = self::post('/v1/payroll/batch', ['employees' => array_values($chunk)], $baseUrl);
+            } catch (TaxLaneApiException $e) {
+                throw self::reindexBatchError($e, $offset);
+            }
+            $results = array_merge($results, $response['data']['results']);
+            $rateLimit = $response['rateLimit']; // the last chunk's reading is the current one
+        }
+
+        return ['data' => ['results' => $results], 'rateLimit' => $rateLimit];
+    }
+
+    // The API's own hard per-request cap (tax-lane:backend/src/
+    // api-lambda.ts) -- calculatePayrollBatch() above chunks by exactly
+    // this, not a smaller/configurable size (no reason to send fewer than
+    // the server's own maximum per request, docs/product/
+    // php-sdk-payroll-batch-auto-chunking.md).
+    private const MAX_PAYROLL_BATCH_SIZE = 1000;
+
+    /**
+     * Rewrites a chunk-local `employees[N].`-prefixed message back to the
+     * caller's original array index (chunk 2's local `employees[3]`
+     * becomes `employees[1003]` for a chunk starting at offset 1000) --
+     * every other exception (a non-`employees[N].`-prefixed
+     * TaxLaneApiException, or a TaxLaneConnectionException, which isn't a
+     * TaxLaneApiException at all) passes through calculatePayrollBatch()
+     * untouched, since this is only ever called on one already caught as a
+     * TaxLaneApiException.
+     */
+    private static function reindexBatchError(TaxLaneApiException $exception, int $offset): TaxLaneApiException
+    {
+        if (!preg_match('/^employees\[(\d+)\]\./', $exception->getMessage(), $matches)) {
+            return $exception;
+        }
+
+        $message = preg_replace(
+            '/^employees\[\d+\]\./',
+            'employees[' . ((int) $matches[1] + $offset) . '].',
+            $exception->getMessage()
+        );
+
+        $class = get_class($exception);
+        return new $class($message, $exception->getCode(), $exception->getRetryAfter(), $exception->getRateLimit());
     }
 
     /**

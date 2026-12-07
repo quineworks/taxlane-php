@@ -41,6 +41,8 @@ final class CurlStub
     private static ?array $lastResult = null;
     /** @var array{url: string, body: string}|null */
     private static ?array $request = null;
+    /** @var list<array{url: string, body: string}> every request made, in order (chunking regression coverage) */
+    private static array $requests = [];
     /** @var callable|null */
     private static $headerFunction = null;
     /** @var array<int, mixed>|null the exact options last passed to curl_setopt_array() */
@@ -88,6 +90,19 @@ final class CurlStub
         return self::$request;
     }
 
+    /**
+     * Every request made since the last reset(), in order -- chunking
+     * regression coverage (a chunked calculatePayrollBatch() call makes
+     * more than one), where request()/$lastResult above only ever reflect
+     * the single most recent one.
+     *
+     * @return list<array{url: string, body: string}>
+     */
+    public static function requests(): array
+    {
+        return self::$requests;
+    }
+
     /** @return array<int, int> microsecond values passed to usleep() in call order */
     public static function usleepCalls(): array
     {
@@ -99,6 +114,7 @@ final class CurlStub
         self::$responseQueue = [];
         self::$lastResult = null;
         self::$request = null;
+        self::$requests = [];
         self::$headerFunction = null;
         self::$options = null;
         self::$usleepCalls = [];
@@ -120,10 +136,22 @@ final class CurlStub
         self::$options = $options;
     }
 
-    /** @internal used by the curl_* stub functions below */
-    public static function recordRequest(string $url, string $body): void
+    /**
+     * @internal used by the curl_* stub functions below -- curl_init()
+     *     calls this with $isNewRequest=true (one fresh $requests entry per
+     *     actual curl_init() call, i.e. per logical HTTP request a chunked
+     *     calculatePayrollBatch() makes), curl_setopt_array() calls it
+     *     again with $isNewRequest=false once it has the real POST body,
+     *     updating that same entry in place.
+     */
+    public static function recordRequest(string $url, string $body, bool $isNewRequest = false): void
     {
         self::$request = ['url' => $url, 'body' => $body];
+        if ($isNewRequest) {
+            self::$requests[] = self::$request;
+        } else {
+            self::$requests[array_key_last(self::$requests)] = self::$request;
+        }
     }
 
     /** @internal used by the curl_* stub functions below */
@@ -181,7 +209,7 @@ final class CurlStub
 
 function curl_init(string $url)
 {
-    CurlStub::recordRequest($url, '');
+    CurlStub::recordRequest($url, '', isNewRequest: true);
     return 'taxlane-stub-handle';
 }
 

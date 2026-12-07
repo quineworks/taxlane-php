@@ -49,11 +49,12 @@ TaxLane::calculateVat(['amount' => 100_000, 'mode' => 'inclusive']);
 
 See [`src/Enums/`](src/Enums/) for the full enum list.
 
-Every method returns `['data' => ..., 'rateLimit' => ...]` — `data` is the
-parsed JSON response as a plain associative array, not a generated class/DTO
-(see [Response shape](#response-shape) below for why), and `rateLimit` is
-the ceiling that request was measured against (see
-[Rate limits](#rate-limits)).
+Every method returns `['data' => ..., 'rateLimit' => ..., 'requestId' => ...]`
+— `data` is the parsed JSON response as a plain associative array, not a
+generated class/DTO (see [Response shape](#response-shape) below for why),
+`rateLimit` is the ceiling that request was measured against (see
+[Rate limits](#rate-limits)), and `requestId` is a handle you can give
+TaxLane support for this exact request (see [Request ID](#request-id)).
 
 <details>
 <summary>Contents</summary>
@@ -67,6 +68,7 @@ the ceiling that request was measured against (see
 - [Timeouts](#timeouts)
 - [User-Agent](#user-agent)
 - [Rate limits](#rate-limits)
+- [Request ID](#request-id)
 - [Limits](#limits)
 - [Batching with calculateMany](#batching-with-calculatemany)
 - [Testing](#testing)
@@ -95,6 +97,8 @@ $response['data'];
 //  'reliefs' => [...], 'bandBreakdown' => [...]]
 $response['rateLimit'];
 // ['limit' => 50, 'remaining' => 49, 'reset' => 1757750400]
+$response['requestId'];
+// 'IB1uHjZEoAMEJjw=' -- give this to TaxLane support if something looks wrong
 ```
 
 Every method throws `TaxLane\TaxLaneApiException` (a `\RuntimeException` --
@@ -343,8 +347,8 @@ since `POST /v1/capital-allowances` has never accepted a nested body.
 
 ## Response shape
 
-Every method returns `['data' => ..., 'rateLimit' => ...]`. `data` is the
-parsed JSON response body as a plain associative array, *not* a generated
+Every method returns `['data' => ..., 'rateLimit' => ..., 'requestId' => ...]`.
+`data` is the parsed JSON response body as a plain associative array, *not* a generated
 readonly class/DTO. PHP has no structural-typing import across a package
 boundary the way the JS/TS SDK's cross-package TS type import does, and
 hand-duplicating every response shape in a third, PHP-only schema would be
@@ -433,6 +437,30 @@ getRetryAfter()` additionally returns the number of seconds to wait
 before retrying, parsed from the `Retry-After` header — see the
 `TaxLaneRateLimitException` example in [Errors](#errors) above for the
 recommended way to catch it.
+
+## Request ID
+
+Every response also carries a `requestId` (parsed from the API Gateway's
+`apigw-requestid` header) — on success, as a third top-level key next to
+`data`/`rateLimit`; on an error, via `TaxLaneApiException::getRequestId()`.
+Include it when reporting an issue to TaxLane support so we can find your
+exact request in our logs:
+
+```php
+use TaxLane\TaxLane;
+use TaxLane\TaxLaneApiException;
+
+try {
+    $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+    $response['requestId']; // e.g. "IB1uHjZEoAMEJjw="
+} catch (TaxLaneApiException $e) {
+    $e->getRequestId(); // same shape, parsed off the error response
+}
+```
+
+`TaxLaneConnectionException` has no `getRequestId()` — a connection failure
+means no response (and therefore no headers) was ever received, same
+reasoning as that exception not having `getRateLimit()` either.
 
 ## Limits
 
@@ -527,9 +555,12 @@ TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000])['data'];
 `fake(array $responses = [])` turns on fake mode, keyed by the public
 method name you call (`calculatePaye`, not `/v1/paye`) — a plain array
 value becomes that call's `data`, with `rateLimit` synthesized as
-`['limit' => 50, 'remaining' => 49, 'reset' => time() + 60]` unless the
-array already has both a `data` and a `rateLimit` key, in which case that
-full shape is used verbatim. `TaxLane::fakeError(int $status, string
+`['limit' => 50, 'remaining' => 49, 'reset' => time() + 60]` and
+`requestId` defaulted to `null` (a faked response has no real HTTP
+response to parse one from), unless the array already has both a `data`
+and a `rateLimit` key, in which case that shape is used as given —
+`requestId` still defaults to `null` there too unless you supply it
+explicitly. `TaxLane::fakeError(int $status, string
 $message, ?int $retryAfter = null)` is a small factory you use as a map
 value in place of a plain array to make that method throw instead of
 return — `$status === 429` throws `TaxLaneRateLimitException`; anything

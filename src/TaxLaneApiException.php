@@ -21,6 +21,7 @@ class TaxLaneApiException extends \RuntimeException implements TaxLaneException
     private ?int $retryAfter;
     /** @var array{limit: int, remaining: int, reset: int}|null */
     private ?array $rateLimit;
+    private ?string $requestId;
 
     /**
      * @param array{limit: int, remaining: int, reset: int}|null $rateLimit
@@ -29,11 +30,13 @@ class TaxLaneApiException extends \RuntimeException implements TaxLaneException
         string $message,
         int $code,
         ?int $retryAfter = null,
-        ?array $rateLimit = null
+        ?array $rateLimit = null,
+        ?string $requestId = null
     ) {
         parent::__construct($message, $code);
         $this->retryAfter = $retryAfter;
         $this->rateLimit = $rateLimit;
+        $this->requestId = $requestId;
     }
 
     /**
@@ -58,5 +61,18 @@ class TaxLaneApiException extends \RuntimeException implements TaxLaneException
     public function getRateLimit(): ?array
     {
         return $this->rateLimit;
+    }
+
+    /**
+     * The `apigw-requestid` header off this same error response -- hand
+     * this to TaxLane support to find this exact request in server-side
+     * logs (see README.md's "Request ID" section). Null only if the API
+     * ever sends a non-200 response without it (hasn't happened per a
+     * live check of every endpoint, kept nullable defensively rather than
+     * asserting it can't, same reasoning as getRateLimit() above).
+     */
+    public function getRequestId(): ?string
+    {
+        return $this->requestId;
     }
 }

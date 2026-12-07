@@ -162,6 +162,24 @@ final class TaxLaneTest extends TestCase
         $this->assertSame(['limit' => 50, 'remaining' => 7, 'reset' => 1_757_750_500], $response['rateLimit']);
     }
 
+    public function testParsesTheRequestIdOffTheTwoHundredResponse(): void
+    {
+        CurlStub::respond(200, '{}', ['apigw-requestid' => 'IB1uHjZEoAMEJjw=']);
+
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame('IB1uHjZEoAMEJjw=', $response['requestId']);
+    }
+
+    public function testRequestIdIsNullOnAResponseThatDoesNotSendTheHeader(): void
+    {
+        CurlStub::respond(200, '{}');
+
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertNull($response['requestId']);
+    }
+
     /** @dataProvider endpoints */
     public function testThrowsTaxLaneApiExceptionWithTheApiMessageAndStatusOnA400Response(
         string $method,
@@ -209,6 +227,53 @@ final class TaxLaneTest extends TestCase
             $this->assertSame(['limit' => 50, 'remaining' => 0, 'reset' => 1_757_750_400], $exception->getRateLimit());
             $this->assertSame(1, $exception->getRetryAfter());
         }
+    }
+
+    public function testPopulatesGetRequestIdOnA429ResponseViaTheInheritedAccessor(): void
+    {
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), [
+            'Retry-After' => '1',
+            'apigw-requestid' => 'IB1vTjS8IAMEJaQ=',
+        ]);
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneRateLimitException to be thrown.');
+        } catch (TaxLaneRateLimitException $exception) {
+            $this->assertSame('IB1vTjS8IAMEJaQ=', $exception->getRequestId());
+            $this->assertSame(1, $exception->getRetryAfter());
+        }
+    }
+
+    public function testPopulatesGetRequestIdOnAPlainFourHundredResponse(): void
+    {
+        CurlStub::respond(400, json_encode(['error' => 'grossAnnualIncome is required and must be a number']), [
+            'apigw-requestid' => 'IB1vTjS8IAMEJaQ=',
+        ]);
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertSame('IB1vTjS8IAMEJaQ=', $exception->getRequestId());
+        }
+    }
+
+    public function testGetRequestIdIsNullWhenTheHeaderIsMissingFromAnErrorResponse(): void
+    {
+        CurlStub::respond(400, json_encode(['error' => 'grossAnnualIncome is required and must be a number']));
+
+        try {
+            TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertNull($exception->getRequestId());
+        }
+    }
+
+    public function testTaxLaneConnectionExceptionHasNoGetRequestIdMethod(): void
+    {
+        $this->assertFalse(method_exists(TaxLaneConnectionException::class, 'getRequestId'));
     }
 
     public function testPopulatesGetRateLimitOnAPlainFourHundredResponseNotJustOnA429(): void
@@ -745,6 +810,22 @@ final class TaxLaneTest extends TestCase
         $this->assertSame(['limit' => 50, 'remaining' => 29, 'reset' => 1_757_750_461], $response['rateLimit']);
     }
 
+    public function testAChunkedCallsRequestIdReflectsTheLastChunksReadingNotTheFirsts(): void
+    {
+        $employees = array_map(static fn (int $i): array => ['grossAnnualIncome' => $i], range(0, 1_499));
+
+        CurlStub::respond(200, json_encode(['results' => array_fill(0, 1_000, ['taxableIncome' => 0])]), [
+            'apigw-requestid' => 'req-chunk-1',
+        ]);
+        CurlStub::respond(200, json_encode(['results' => array_fill(0, 500, ['taxableIncome' => 0])]), [
+            'apigw-requestid' => 'req-chunk-2',
+        ]);
+
+        $response = TaxLane::calculatePayrollBatch(['employees' => $employees]);
+
+        $this->assertSame('req-chunk-2', $response['requestId']);
+    }
+
     public function testZeroOrOneEmployeesMakesASingleRequestUnchangedFromToday(): void
     {
         CurlStub::respond(200, json_encode(['results' => []]));
@@ -787,12 +868,16 @@ final class TaxLaneTest extends TestCase
         $this->assertSame(50, $response['rateLimit']['limit']);
         $this->assertSame(49, $response['rateLimit']['remaining']);
         $this->assertGreaterThanOrEqual(time(), $response['rateLimit']['reset']);
+        // A faked response has no real HTTP response to parse a request ID
+        // from -- defaults to null, same as an unconfigured rateLimit key
+        // would synthesize rather than omit.
+        $this->assertNull($response['requestId']);
         // Regression proof that no network call -- real or stubbed-curl --
         // happened at all.
         $this->assertNull(CurlStub::request());
     }
 
-    public function testFakeUsesTheFullDataAndRateLimitShapeVerbatimWhenBothKeysArePresent(): void
+    public function testFakeUsesTheFullDataAndRateLimitShapeVerbatimButDefaultsRequestIdToNullWhenAbsent(): void
     {
         TaxLane::fake([
             'calculatePaye' => [
@@ -804,7 +889,33 @@ final class TaxLaneTest extends TestCase
         $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
 
         $this->assertSame(
-            ['data' => ['payeTax' => 1], 'rateLimit' => ['limit' => 10, 'remaining' => 0, 'reset' => 1_000]],
+            [
+                'data' => ['payeTax' => 1],
+                'rateLimit' => ['limit' => 10, 'remaining' => 0, 'reset' => 1_000],
+                'requestId' => null,
+            ],
+            $response,
+        );
+    }
+
+    public function testFakeUsesAnExplicitRequestIdVerbatimWhenTheFullShapeSuppliesOne(): void
+    {
+        TaxLane::fake([
+            'calculatePaye' => [
+                'data' => ['payeTax' => 1],
+                'rateLimit' => ['limit' => 10, 'remaining' => 0, 'reset' => 1_000],
+                'requestId' => 'test-123',
+            ],
+        ]);
+
+        $response = TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+
+        $this->assertSame(
+            [
+                'data' => ['payeTax' => 1],
+                'rateLimit' => ['limit' => 10, 'remaining' => 0, 'reset' => 1_000],
+                'requestId' => 'test-123',
+            ],
             $response,
         );
     }
@@ -908,6 +1019,21 @@ final class TaxLaneTest extends TestCase
         $this->assertSame(['net' => 100, 'vat' => 7, 'gross' => 107], $results[0]['data']);
         $this->assertSame(['net' => 200, 'vat' => 14, 'gross' => 214], $results[1]['data']);
         $this->assertSame(['net' => 300, 'vat' => 21, 'gross' => 321], $results[2]['data']);
+    }
+
+    public function testCalculateManyKeepsEachItemsOwnRequestIdIndependentNotSwappedOrShared(): void
+    {
+        CurlStub::respond(200, json_encode(['net' => 100, 'vat' => 7, 'gross' => 107]), ['apigw-requestid' => 'req-a']);
+        CurlStub::respond(400, json_encode(['error' => 'amount must be positive']), ['apigw-requestid' => 'req-b']);
+
+        $results = TaxLane::calculateMany('calculateVat', [
+            ['amount' => 100, 'mode' => 'exclusive'],
+            ['amount' => -5, 'mode' => 'exclusive'],
+        ]);
+
+        $this->assertSame('req-a', $results[0]['requestId']);
+        $this->assertInstanceOf(TaxLaneApiException::class, $results[1]);
+        $this->assertSame('req-b', $results[1]->getRequestId());
     }
 
     public function testCalculateManyIsolatesOneItemsFailureWithoutAffectingItsNeighbors(): void

@@ -120,7 +120,7 @@ final class TaxLane
      *     `secondaryAnnualIncome`, `annualRentPaid`, `terminationBenefit`,
      *     `pensionContribution`, `nhfContribution`, `nhisContribution`,
      *     `lifeAssurancePremiumContribution`.
-     * @return array{data: TaxLanePayeResult, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{data: TaxLanePayeResult, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}
      *     `data` has `taxableIncome`, `payeTax`, `annualTax`, `monthlyTax`,
      *     a `reliefs` breakdown, and a `bandBreakdown` array.
      * @throws TaxLaneApiException on a non-200 response.
@@ -151,7 +151,7 @@ final class TaxLane
      * as before this method existed -- byte-for-byte unchanged.
      *
      * @param array{employees?: array<int, array<string, mixed>>} $input
-     * @return array{data: array{results: list<TaxLanePayeResult>}, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{data: array{results: list<TaxLanePayeResult>}, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}
      * @throws TaxLaneApiException on a non-200 response.
      */
     public static function calculatePayrollBatch(array $input, ?string $baseUrl = null): array
@@ -163,6 +163,7 @@ final class TaxLane
 
         $results = [];
         $rateLimit = null;
+        $requestId = null;
         foreach (array_chunk($employees, self::MAX_PAYROLL_BATCH_SIZE, true) as $chunk) {
             $offset = (int) array_key_first($chunk);
             try {
@@ -172,9 +173,10 @@ final class TaxLane
             }
             $results = array_merge($results, $response['data']['results']);
             $rateLimit = $response['rateLimit']; // the last chunk's reading is the current one
+            $requestId = $response['requestId']; // same convention -- the last chunk's reading is the current one
         }
 
-        return ['data' => ['results' => $results], 'rateLimit' => $rateLimit];
+        return ['data' => ['results' => $results], 'rateLimit' => $rateLimit, 'requestId' => $requestId];
     }
 
     // The API's own hard per-request cap (tax-lane:backend/src/
@@ -207,7 +209,13 @@ final class TaxLane
         );
 
         $class = get_class($exception);
-        return new $class($message, $exception->getCode(), $exception->getRetryAfter(), $exception->getRateLimit());
+        return new $class(
+            $message,
+            $exception->getCode(),
+            $exception->getRetryAfter(),
+            $exception->getRateLimit(),
+            $exception->getRequestId()
+        );
     }
 
     /**
@@ -220,6 +228,7 @@ final class TaxLane
      * @return array{
      *     data: array{net: int|float, vat: int|float, gross: int|float},
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `net`, `vat`, `gross`.
      * @throws TaxLaneApiException on a non-200 response.
@@ -243,6 +252,7 @@ final class TaxLane
      *         turnoverToFloor: int|float,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `turnover`, `taxOwed`, `belowFloor`, `monthlySetAside`,
      *     `turnoverToFloor`.
@@ -273,6 +283,7 @@ final class TaxLane
      *         effectiveRate: float,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `turnover`, `allowableExpenses`, `capitalAllowance`,
      *     `taxableProfit`, `taxOwed`, `effectiveRate`.
@@ -306,6 +317,7 @@ final class TaxLane
      *         developmentLevy?: array{assessableProfit: int|float, developmentLevy: int|float},
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `eligibility` always; `standardRate` and
      *     `developmentLevy` only when their triggering field was sent.
@@ -336,6 +348,7 @@ final class TaxLane
      *         net: int|float,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `transactionType`, `mode`, `amount`, `rate`, `gross`,
      *     `withheld`, `net`.
@@ -366,6 +379,7 @@ final class TaxLane
      *         employeePaye: TaxLanePayeResult,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `annualGrossPay`, `pensionablePay`, the four statutory
      *     employer contributions, `totalStatutoryEmployerCost`, and a
@@ -403,6 +417,7 @@ final class TaxLane
      *         vaWithholdingEstimate?: int|float,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `chargeableGain`, `exempt`, `exemptReason` (only when
      *     exempt), `cgtLiability`, and `vaWithholdingEstimate` (digital
@@ -429,6 +444,7 @@ final class TaxLane
      *         exempt: bool,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `instrumentType`, `amount`, `rate` (null for the two
      *     fixed-fee instrument types), `duty`, `exempt`.
@@ -463,6 +479,7 @@ final class TaxLane
      *         totalLandedCost: int|float,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `fob`, `freight`, `insurance`, `cif`, `band`,
      *     `dutyRate`, `duty`, `surcharge`, `etls`, `fcs`, `vat`,
@@ -487,6 +504,7 @@ final class TaxLane
      *         monthlyNhfContribution: int|float,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `annualBasicSalary`, `annualNhfContribution`,
      *     `monthlyNhfContribution`.
@@ -518,6 +536,7 @@ final class TaxLane
      *         projection: list<array{year: int, balance: int|float}>,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `pensionablePay`, `employeeContribution`,
      *     `employerContribution`, `voluntaryContribution`,
@@ -558,6 +577,7 @@ final class TaxLane
      *         taxableProfit: int|float,
      *     },
      *     rateLimit: array{limit: int, remaining: int, reset: int},
+     *     requestId: ?string,
      * }
      *     `data` has `assessableProfit`, `lossReliefApplied`,
      *     `lossReliefCarriedForward`, `capitalAllowanceApplied`,
@@ -623,7 +643,7 @@ final class TaxLane
      * entry per item.
      *
      * @param list<array<string, mixed>> $inputs
-     * @return list<array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}|TaxLaneApiException|TaxLaneConnectionException>
+     * @return list<array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}|TaxLaneApiException|TaxLaneConnectionException>
      * @throws \InvalidArgumentException if $method is "calculatePayrollBatch" or not one of the 13 batchable methods.
      */
     public static function calculateMany(string $method, array $inputs, ?string $baseUrl = null): array
@@ -707,7 +727,7 @@ final class TaxLane
      * immediately, same as it would for a single calculate*() call.
      *
      * @param array<string, mixed> $input
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}|TaxLaneApiException
+     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}|TaxLaneApiException
      */
     private static function resolveFakeOne(string $path, array $input): array|TaxLaneApiException
     {
@@ -730,7 +750,7 @@ final class TaxLane
      * second time.
      *
      * @param list<BatchItem> $wave
-     * @return list<array{0: BatchItem, 1: array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}|TaxLaneApiException|TaxLaneConnectionException}>
+     * @return list<array{0: BatchItem, 1: array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}|TaxLaneApiException|TaxLaneConnectionException}>
      */
     private static function runWave(string $path, array $wave, ?string $baseUrl): array
     {
@@ -964,7 +984,7 @@ final class TaxLane
      * local or production, so there's nothing for it to do with it.
      *
      * @param array<string, mixed> $body
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}
      */
     private static function resolveFake(string $path, array $body): array
     {
@@ -987,16 +1007,20 @@ final class TaxLane
 
         // A plain array becomes `data` with a synthesized `rateLimit`,
         // unless it already has both a `data` and a `rateLimit` key, in
-        // which case that full shape is used verbatim (for the rare test
-        // that cares about a specific `remaining`/`reset` value).
+        // which case that shape is used verbatim (for the rare test that
+        // cares about a specific `remaining`/`reset` value) -- `requestId`
+        // defaults to null here too unless the caller's array already
+        // supplies it explicitly, since a faked response has no real HTTP
+        // response to parse one from.
         if (array_key_exists('data', $response) && array_key_exists('rateLimit', $response)) {
-            /** @var array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}} $response */
-            return $response;
+            /** @var array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}, requestId?: ?string} $response */
+            return $response + ['requestId' => null];
         }
 
         return [
             'data' => $response,
             'rateLimit' => ['limit' => 50, 'remaining' => 49, 'reset' => time() + 60],
+            'requestId' => null,
         ];
     }
 
@@ -1026,7 +1050,7 @@ final class TaxLane
      * real network -- entirely; see resolveFake().
      *
      * @param array<string, mixed> $body
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}
      */
     private static function post(string $path, array $body, ?string $baseUrl): array
     {
@@ -1073,7 +1097,7 @@ final class TaxLane
 
     /**
      * @param array<string, mixed> $body
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}
      */
     private static function attempt(string $path, array $body, ?string $baseUrl): array
     {
@@ -1157,13 +1181,21 @@ final class TaxLane
      * its wave-mates.
      *
      * @param array<string, string> $responseHeaders keyed by lowercase header name
-     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}
      * @throws TaxLaneApiException
      */
     private static function resolveResponse(int $status, string $responseBody, array $responseHeaders): array
     {
         /** @var mixed $decoded */
         $decoded = json_decode($responseBody, true);
+
+        // API Gateway sets this unconditionally on every response, success
+        // or error (live-confirmed, docs/product/
+        // php-sdk-request-id-for-support-correlation.md) -- read once here,
+        // same as the rate-limit headers below, and threaded into both the
+        // success return and the non-200 throw so a caller can hand TaxLane
+        // support a precise handle on this exact request.
+        $requestId = $responseHeaders['apigw-requestid'] ?? null;
 
         if ($status !== 200) {
             $message = (is_array($decoded) && isset($decoded['error']))
@@ -1185,8 +1217,8 @@ final class TaxLane
                 ]
                 : null;
             throw $status === 429
-                ? new TaxLaneRateLimitException($message, $status, $retryAfter, $rateLimit)
-                : new TaxLaneApiException($message, $status, $retryAfter, $rateLimit);
+                ? new TaxLaneRateLimitException($message, $status, $retryAfter, $rateLimit, $requestId)
+                : new TaxLaneApiException($message, $status, $retryAfter, $rateLimit, $requestId);
         }
 
         // The three X-RateLimit-* headers are always present, on every
@@ -1198,6 +1230,7 @@ final class TaxLane
                 'remaining' => (int) $responseHeaders['x-ratelimit-remaining'],
                 'reset' => (int) $responseHeaders['x-ratelimit-reset'],
             ],
+            'requestId' => $requestId,
         ];
     }
 }

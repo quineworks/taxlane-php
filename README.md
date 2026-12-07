@@ -67,6 +67,7 @@ the ceiling that request was measured against (see
 - [User-Agent](#user-agent)
 - [Rate limits](#rate-limits)
 - [Limits](#limits)
+- [Batching with calculateMany](#batching-with-calculatemany)
 - [Testing](#testing)
 - [Distribution](#distribution)
 - [License](#license)
@@ -430,6 +431,60 @@ fails, `TaxLaneApiException` or `TaxLaneConnectionException` is thrown as
 before. A plain `4xx` other than `429` still throws on the first attempt,
 unchanged — a request-shape error produces the identical result on every
 retry.
+
+Need to call one of these calculators for many records at once? See
+[Batching with `calculateMany`](#batching-with-calculatemany) below for a
+bounded-concurrency alternative to a one-at-a-time loop.
+
+## Batching with `calculateMany`
+
+```php
+use TaxLane\TaxLane;
+
+$results = TaxLane::calculateMany('calculateVat', [
+    ['amount' => 100_000, 'mode' => 'exclusive'],
+    ['amount' => -5, 'mode' => 'exclusive'], // invalid -- isolated, doesn't abort the batch
+    ['amount' => 250_000, 'mode' => 'inclusive'],
+]);
+
+$results[0]['data']['vat'];                   // 7500
+$results[1] instanceof \TaxLane\TaxLaneApiException; // true -- getCode() === 400
+$results[2]['data']['vat'];                   // 32608.69...
+```
+
+`calculateMany(string $method, array $inputs, ?string $baseUrl = null): array`
+runs any of this SDK's 13 single-item `calculate*()` methods (everything
+except `calculatePayrollBatch`, which already has its own server-side
+batch endpoint and keeps its own all-or-nothing failure model) over a list
+of inputs with bounded, `curl_multi`-based concurrency instead of a
+blocking one-at-a-time loop. `$method` is the method name as a string
+(`'calculateVat'`, not `'/v1/vat'`) — passing `'calculatePayrollBatch'` or
+an unrecognized name throws `\InvalidArgumentException` immediately,
+before any network call.
+
+`$results` is always the same length as `$inputs`, in the same order:
+`$results[$i]` is either that item's success shape (exactly what calling
+the single-item method standalone would have returned) or the actual
+`TaxLaneApiException`/`TaxLaneConnectionException` it would have thrown —
+**never thrown out of `calculateMany()` itself**. Each input is treated as
+an independent record (think 500 separate invoices), so one bad row never
+aborts the other 499 — unlike `calculatePayrollBatch()`'s one logical
+payroll run, where an all-or-nothing failure is what you actually want. If
+you do want all-or-nothing here, it's one line away:
+`foreach ($results as $r) { if ($r instanceof \Throwable) throw $r; }`.
+
+Concurrency is fixed at 5 in-flight requests at a time and isn't
+configurable — the API's 50 req/sec limit (see [Limits](#limits) above) is
+shared across every caller, not just yours, so a batching helper here
+stays a conservative, fixed-ceiling citizen of that shared limit rather
+than a knob you could accidentally turn into a bad one. The existing 429/
+5xx/connection retry behavior described in [Limits](#limits) still
+applies, just computed once per wave of up to 5 instead of once per
+request.
+
+`TaxLane::fake()` (see [Testing](#testing) below) works with
+`calculateMany()` the same way it works with every other method — no new
+concepts needed.
 
 ## Testing
 

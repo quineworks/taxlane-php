@@ -542,6 +542,264 @@ final class TaxLane
         return self::post('/v1/capital-allowances', $body, $baseUrl);
     }
 
+    /**
+     * Batches any of the 13 single-item calculate*() methods above (not
+     * calculatePayrollBatch(), which already has its own server-side batch
+     * endpoint and a deliberately different, fail-fast failure model --
+     * see this method's own docblock). $method is the public method name
+     * (`'calculateVat'`, not `'/v1/vat'`), the same key space fake()'s
+     * $responses map already uses.
+     *
+     * $results is always the same length as $inputs, in the same order:
+     * $results[$i] is either that item's success shape (exactly what
+     * calling the single-item method standalone would have returned) or
+     * the TaxLaneApiException/TaxLaneConnectionException it would have
+     * thrown -- never thrown out of calculateMany() itself, since each
+     * $inputs entry is an independent business record (500 separate
+     * invoices, 300 separate vendor payments) where one bad row aborting
+     * every other one is almost never what a caller actually wants
+     * (unlike calculatePayrollBatch()'s one logical payroll run, which
+     * stays fail-fast). A caller who does want all-or-nothing gets it
+     * back trivially:
+     * `foreach ($results as $r) { if ($r instanceof \Throwable) throw $r; }`.
+     *
+     * Internally dispatches in fixed-size waves of self::BATCH_CONCURRENCY
+     * via curl_multi_* (docs/product/
+     * php-sdk-calculate-many-concurrent-batch.md in the taxlane-php
+     * mirror -- the API's 50 req/sec Gateway ceiling is shared globally
+     * across every caller, not per-caller, so this is deliberately not
+     * configurable). Reuses post()'s own 429/5xx/connection retry decision
+     * table (classifyRetry() below), batched once per wave rather than
+     * independently per item: once every item in a wave has either
+     * succeeded or failed terminally, calculateMany() sleeps once for
+     * whichever retryable item needs the longest wait, then re-dispatches
+     * only the items still owed a retry as the next wave.
+     *
+     * In fake mode (TaxLane::fake()), bypasses curl_multi_* and the real
+     * network entirely, resolving each item through the same resolveFake()
+     * path post() already uses, in order, so TaxLane::recorded() gets one
+     * entry per item.
+     *
+     * @param list<array<string, mixed>> $inputs
+     * @return list<array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}|TaxLaneApiException|TaxLaneConnectionException>
+     * @throws \InvalidArgumentException if $method is "calculatePayrollBatch" or not one of the 13 batchable methods.
+     */
+    public static function calculateMany(string $method, array $inputs, ?string $baseUrl = null): array
+    {
+        $path = self::assertBatchable($method);
+
+        if ($inputs === []) {
+            return [];
+        }
+
+        if (self::$fakeResponses !== null) {
+            return array_map(
+                static fn (array $input): array|TaxLaneApiException => self::resolveFakeOne($path, $input),
+                array_values($inputs)
+            );
+        }
+
+        $pending = [];
+        foreach (array_values($inputs) as $i => $input) {
+            $pending[] = new BatchItem($i, $input);
+        }
+
+        $results = [];
+        while ($pending !== []) {
+            $wave = array_splice($pending, 0, self::BATCH_CONCURRENCY);
+            $longestWait = 0.0;
+            foreach (self::runWave($path, $wave, $baseUrl) as [$item, $outcome]) {
+                if ($outcome instanceof TaxLaneException) {
+                    [$shouldRetry, $wait] = self::classifyRetry($outcome, $item);
+                    if ($shouldRetry) {
+                        $pending[] = $item;
+                        $longestWait = max($longestWait, $wait);
+                        continue;
+                    }
+                }
+                $results[$item->index] = $outcome;
+            }
+            if ($longestWait > 0.0) {
+                usleep((int) ($longestWait * 1_000_000));
+            }
+        }
+
+        ksort($results);
+        return array_values($results);
+    }
+
+    // The fixed concurrency ceiling calculateMany() dispatches in -- not a
+    // parameter (see that method's own docblock): a configurable knob is
+    // also the most likely way a caller accidentally becomes a bad citizen
+    // of the shared, not-per-caller rate limit this exists to respect.
+    private const BATCH_CONCURRENCY = 5;
+
+    /**
+     * Validates $method is one of the 13 batchable calculate*() methods
+     * and returns its REST path (looked up via METHOD_BY_PATH, the same
+     * table resolveFake() already uses, rather than a second hand-written
+     * map that could drift from it) -- throws \InvalidArgumentException
+     * for "calculatePayrollBatch" (see calculateMany()'s own docblock) or
+     * any other unrecognized name, before any network call.
+     */
+    private static function assertBatchable(string $method): string
+    {
+        $path = array_search($method, self::METHOD_BY_PATH, true);
+        if ($path === false || $method === 'calculatePayrollBatch') {
+            throw new \InvalidArgumentException(
+                "TaxLane::calculateMany() doesn't support \"{$method}\" -- pass the name of one of the 13 "
+                . 'single-item calculate*() methods (not calculatePayrollBatch, which has its own batch endpoint).'
+            );
+        }
+
+        return $path;
+    }
+
+    /**
+     * calculateMany()'s fake-mode path for one item -- isolates
+     * resolveFake()'s throw per item instead of letting it abort the whole
+     * batch, the same partial-success contract the real-network path
+     * offers. TaxLaneFakeNotConfiguredException (a missing fake()
+     * response, a test setup bug rather than a modeled API failure) is
+     * deliberately NOT caught here -- it still aborts calculateMany()
+     * immediately, same as it would for a single calculate*() call.
+     *
+     * @param array<string, mixed> $input
+     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}|TaxLaneApiException
+     */
+    private static function resolveFakeOne(string $path, array $input): array|TaxLaneApiException
+    {
+        try {
+            return self::resolveFake($path, $input);
+        } catch (TaxLaneApiException $e) {
+            return $e;
+        }
+    }
+
+    /**
+     * Dispatches up to self::BATCH_CONCURRENCY items at once via
+     * curl_multi_*, waits for the whole wave to finish, then returns each
+     * item paired with its outcome (the success shape, or the
+     * TaxLaneApiException/TaxLaneConnectionException that item's call
+     * would have thrown standalone) -- never throws itself, so one item's
+     * failure can never abort its wave-mates. Shares curlOptions() and
+     * resolveResponse() with attempt() below rather than duplicating the
+     * cURL option construction or the status/header decision table a
+     * second time.
+     *
+     * @param list<BatchItem> $wave
+     * @return list<array{0: BatchItem, 1: array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}|TaxLaneApiException|TaxLaneConnectionException}>
+     */
+    private static function runWave(string $path, array $wave, ?string $baseUrl): array
+    {
+        $url = ($baseUrl ?? self::API_BASE_URL) . $path;
+        $mh = curl_multi_init();
+        /** @var array<int|string, array{item: BatchItem, headers: array<string, string>}> */
+        $byHandle = [];
+
+        foreach ($wave as $item) {
+            $json = json_encode($item->input, JSON_THROW_ON_ERROR);
+            $ch = curl_init($url);
+            $id = self::handleKey($ch);
+            $byHandle[$id] = ['item' => $item, 'headers' => []];
+            curl_setopt_array($ch, self::curlOptions(
+                $json,
+                static function ($curlHandle, string $header) use ($id, &$byHandle): int {
+                    $parts = explode(':', $header, 2);
+                    if (count($parts) === 2) {
+                        $byHandle[$id]['headers'][strtolower(trim($parts[0]))] = trim($parts[1]);
+                    }
+                    return strlen($header);
+                }
+            ));
+            curl_multi_add_handle($mh, $ch);
+        }
+
+        do {
+            curl_multi_exec($mh, $stillRunning);
+            if ($stillRunning > 0) {
+                curl_multi_select($mh);
+            }
+        } while ($stillRunning > 0);
+
+        $outcomes = [];
+        while (($info = curl_multi_info_read($mh)) !== false) {
+            $ch = $info['handle'];
+            $id = self::handleKey($ch);
+            $item = $byHandle[$id]['item'];
+            $headers = $byHandle[$id]['headers'];
+
+            if ($info['result'] !== \CURLE_OK) {
+                $outcome = new TaxLaneConnectionException('TaxLane request failed: ' . curl_error($ch));
+            } else {
+                $body = (string) curl_multi_getcontent($ch);
+                $status = (int) curl_getinfo($ch, \CURLINFO_HTTP_CODE);
+                try {
+                    $outcome = self::resolveResponse($status, $body, $headers);
+                } catch (TaxLaneApiException $e) {
+                    $outcome = $e;
+                }
+            }
+
+            curl_multi_remove_handle($mh, $ch);
+            curl_close($ch);
+            $outcomes[] = [$item, $outcome];
+        }
+
+        curl_multi_close($mh);
+
+        return $outcomes;
+    }
+
+    /**
+     * A real curl_init()/curl_multi_info_read() handle is a \CurlHandle
+     * object, which PHP (since 8.0) refuses as an array key -- see
+     * php.watch/versions/8.0/resource-CurlHandle. spl_object_id() gives
+     * runWave()'s $byHandle map a stable int key for it instead. Tests
+     * stub curl_init() to return a plain string id rather than a real
+     * \CurlHandle, which is already a valid array key, so it passes
+     * through unchanged.
+     */
+    private static function handleKey(object|string $ch): int|string
+    {
+        return is_object($ch) ? spl_object_id($ch) : $ch;
+    }
+
+    /**
+     * Mirrors post()'s own 429/5xx/connection retry decision table
+     * exactly, for one calculateMany() item -- computed rather than slept
+     * inline, since the wave loop needs to know *whether* and *how long*
+     * to wait without sleeping immediately (every item in a wave is
+     * classified first; the loop sleeps once for the longest wait among
+     * them, not once per item). Mutates $item's own attempt counters,
+     * independent of every other item's.
+     *
+     * @return array{0: bool, 1: float} [$shouldRetry, $waitSeconds]
+     */
+    private static function classifyRetry(TaxLaneException $e, BatchItem $item): array
+    {
+        if ($e instanceof TaxLaneRateLimitException) {
+            if ($item->rateLimitAttempt >= self::MAX_RETRIES) {
+                return [false, 0.0];
+            }
+            $item->rateLimitAttempt++;
+            return [true, (float) min($e->getRetryAfter() ?? 1, self::MAX_RETRY_WAIT_SECONDS)];
+        }
+
+        $isTransient = $e instanceof TaxLaneConnectionException
+            || ($e instanceof TaxLaneApiException && $e->getCode() >= 500);
+        if (!$isTransient || $item->transientAttempt >= self::MAX_TRANSIENT_RETRIES) {
+            return [false, 0.0];
+        }
+
+        $item->transientAttempt++;
+        $base = min(
+            self::TRANSIENT_BACKOFF_BASE_SECONDS * (2 ** ($item->transientAttempt - 1)),
+            self::TRANSIENT_BACKOFF_CAP_SECONDS
+        );
+        return [true, random_int(0, (int) ($base * 1_000_000)) / 1_000_000];
+    }
+
     // 1 retry => at most 2 attempts total; see post()'s docblock.
     private const MAX_RETRIES = 1;
 
@@ -789,7 +1047,43 @@ final class TaxLane
         // namespace first, falling back to the global namespace only if no
         // such function is defined there. See CurlStub.php's own docblock.
         $ch = curl_init($url);
-        curl_setopt_array($ch, [
+        curl_setopt_array($ch, self::curlOptions(
+            $json,
+            static function ($ch, string $header) use (&$responseHeaders): int {
+                $parts = explode(':', $header, 2);
+                if (count($parts) === 2) {
+                    $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+                }
+                return strlen($header);
+            }
+        ));
+
+        $responseBody = curl_exec($ch);
+        if ($responseBody === false) {
+            $error = curl_error($ch);
+            curl_close($ch);
+            throw new TaxLaneConnectionException("TaxLane request failed: {$error}");
+        }
+
+        $status = (int) curl_getinfo($ch, \CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        return self::resolveResponse($status, (string) $responseBody, $responseHeaders);
+    }
+
+    /**
+     * The cURL options every request -- single (attempt()) or batched
+     * (runWave()) -- sends, parameterized only by the JSON body and the
+     * header callback (a single request's $responseHeaders local vs. a
+     * batch wave's per-handle map -- see runWave()'s own comment on why
+     * that callback can't just be this same closure reused across
+     * handles).
+     *
+     * @return array<int, mixed>
+     */
+    private static function curlOptions(string $json, callable $onHeader): array
+    {
+        return [
             \CURLOPT_POST => true,
             \CURLOPT_POSTFIELDS => $json,
             \CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
@@ -807,32 +1101,32 @@ final class TaxLane
             // casing on the wire -- lowercase the name here so lookups
             // below don't have to care that the Lambda/Gateway sends
             // `X-RateLimit-*` while curl could hand back any case.
-            \CURLOPT_HEADERFUNCTION => static function ($ch, string $header) use (&$responseHeaders): int {
-                $parts = explode(':', $header, 2);
-                if (count($parts) === 2) {
-                    $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
-                }
-                return strlen($header);
-            },
-        ]);
+            \CURLOPT_HEADERFUNCTION => $onHeader,
+        ];
+    }
 
-        $responseBody = curl_exec($ch);
-        if ($responseBody === false) {
-            $error = curl_error($ch);
-            curl_close($ch);
-            throw new TaxLaneConnectionException("TaxLane request failed: {$error}");
-        }
-
-        $status = (int) curl_getinfo($ch, \CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
+    /**
+     * The shared non-200/200 decision table both attempt() (single
+     * request) and runWave() (one batched item) resolve a finished
+     * request's status/body/headers through -- throws
+     * TaxLaneRateLimitException/TaxLaneApiException on a non-200 exactly
+     * as attempt() always has; runWave() catches that throw per item
+     * instead of letting it propagate, so one item's failure can't abort
+     * its wave-mates.
+     *
+     * @param array<string, string> $responseHeaders keyed by lowercase header name
+     * @return array{data: array<string, mixed>, rateLimit: array{limit: int, remaining: int, reset: int}}
+     * @throws TaxLaneApiException
+     */
+    private static function resolveResponse(int $status, string $responseBody, array $responseHeaders): array
+    {
         /** @var mixed $decoded */
-        $decoded = json_decode((string) $responseBody, true);
+        $decoded = json_decode($responseBody, true);
 
         if ($status !== 200) {
             $message = (is_array($decoded) && isset($decoded['error']))
                 ? (string) $decoded['error']
-                : (string) $responseBody;
+                : $responseBody;
             // Only the Lambda's own 429 sets this (`Retry-After: 1`, see
             // PR#1886) -- every other non-200 response has no such header.
             $retryAfter = isset($responseHeaders['retry-after']) ? (int) $responseHeaders['retry-after'] : null;
@@ -863,6 +1157,25 @@ final class TaxLane
                 'reset' => (int) $responseHeaders['x-ratelimit-reset'],
             ],
         ];
+    }
+}
+
+/**
+ * One calculateMany() input's progress through the wave loop -- tracks its
+ * own 429/transient retry-attempt counters independently of every other
+ * item in the same batch, since one item's retry budget must never affect
+ * another's (the whole reason this is a per-item object instead of the
+ * single pair of counters post()'s own loop uses for its one request).
+ */
+final class BatchItem
+{
+    /** @param array<string, mixed> $input */
+    public function __construct(
+        public int $index,
+        public array $input,
+        public int $rateLimitAttempt = 0,
+        public int $transientAttempt = 0,
+    ) {
     }
 }
 

@@ -558,8 +558,13 @@ final class TaxLaneTest extends TestCase
         TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
     }
 
-    public function testExportsExactlyTheFourteenMethodsMatchingTheJsSdkOneToOne(): void
+    public function testExportsExactlyTheFourteenMethodsMatchingTheJsSdkOneToOnePlusCalculateMany(): void
     {
+        // calculateMany() is deliberately the one calculate*-prefixed
+        // method with no JS SDK equivalent -- a PHP-only bounded-
+        // concurrency batching helper, not a /v1/* endpoint wrapper (see
+        // its own docblock) -- so it's listed separately rather than
+        // folded into $expected's endpoint-mirroring list above it.
         $expected = [
             'calculatePaye',
             'calculatePayrollBatch',
@@ -575,6 +580,7 @@ final class TaxLaneTest extends TestCase
             'calculateNhfContribution',
             'calculatePensionContribution',
             'calculateCapitalAllowances',
+            'calculateMany',
         ];
 
         $methods = array_values(array_filter(
@@ -582,7 +588,7 @@ final class TaxLaneTest extends TestCase
             static fn(string $name): bool => str_starts_with($name, 'calculate'),
         ));
 
-        $this->assertCount(14, $methods);
+        $this->assertCount(15, $methods);
         $this->assertSame($expected, $methods);
     }
 
@@ -882,5 +888,155 @@ final class TaxLaneTest extends TestCase
         $this->expectException(TaxLaneFakeNotConfiguredException::class);
 
         TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000]);
+    }
+
+    public function testCalculateManyReturnsEveryItemsSuccessShapeInOriginalOrder(): void
+    {
+        CurlStub::respond(200, json_encode(['net' => 100, 'vat' => 7, 'gross' => 107]));
+        CurlStub::respond(200, json_encode(['net' => 200, 'vat' => 14, 'gross' => 214]));
+        CurlStub::respond(200, json_encode(['net' => 300, 'vat' => 21, 'gross' => 321]));
+
+        $results = TaxLane::calculateMany('calculateVat', [
+            ['amount' => 100, 'mode' => 'exclusive'],
+            ['amount' => 200, 'mode' => 'exclusive'],
+            ['amount' => 300, 'mode' => 'exclusive'],
+        ]);
+
+        $this->assertCount(3, $results);
+        $this->assertSame(['net' => 100, 'vat' => 7, 'gross' => 107], $results[0]['data']);
+        $this->assertSame(['net' => 200, 'vat' => 14, 'gross' => 214], $results[1]['data']);
+        $this->assertSame(['net' => 300, 'vat' => 21, 'gross' => 321], $results[2]['data']);
+    }
+
+    public function testCalculateManyIsolatesOneItemsFailureWithoutAffectingItsNeighbors(): void
+    {
+        CurlStub::respond(200, json_encode(['net' => 100, 'vat' => 7, 'gross' => 107]));
+        CurlStub::respond(400, json_encode(['error' => 'amount must be positive']));
+        CurlStub::respond(200, json_encode(['net' => 300, 'vat' => 21, 'gross' => 321]));
+
+        $results = TaxLane::calculateMany('calculateVat', [
+            ['amount' => 100, 'mode' => 'exclusive'],
+            ['amount' => -5, 'mode' => 'exclusive'],
+            ['amount' => 300, 'mode' => 'exclusive'],
+        ]);
+
+        $this->assertCount(3, $results);
+        $this->assertSame(['net' => 100, 'vat' => 7, 'gross' => 107], $results[0]['data']);
+        $this->assertInstanceOf(TaxLaneApiException::class, $results[1]);
+        $this->assertSame(400, $results[1]->getCode());
+        $this->assertSame(['net' => 300, 'vat' => 21, 'gross' => 321], $results[2]['data']);
+    }
+
+    public function testCalculateManyRetriesA429OncePerItemComposingWithWaveBasedBatching(): void
+    {
+        CurlStub::respond(429, json_encode(['error' => 'Too Many Requests']), ['Retry-After' => '1']);
+        CurlStub::respond(200, json_encode(['net' => 100, 'vat' => 7, 'gross' => 107]));
+
+        $results = TaxLane::calculateMany('calculateVat', [['amount' => 100, 'mode' => 'exclusive']]);
+
+        $this->assertSame(['net' => 100, 'vat' => 7, 'gross' => 107], $results[0]['data']);
+        $this->assertSame([1_000_000], CurlStub::usleepCalls());
+    }
+
+    public function testCalculateManyNeverDispatchesMoreThanBatchConcurrencyHandlesAtOnce(): void
+    {
+        CurlStub::respond(200, json_encode(['net' => 1, 'vat' => 1, 'gross' => 1]));
+
+        $inputs = array_map(static fn (int $i): array => ['amount' => $i, 'mode' => 'exclusive'], range(1, 7));
+        $results = TaxLane::calculateMany('calculateVat', $inputs);
+
+        $this->assertCount(7, $results);
+        $this->assertSame(5, CurlStub::maxConcurrentHandles());
+    }
+
+    public function testCalculateManyWithCalculatePayrollBatchThrowsInvalidArgumentWithNoNetworkCall(): void
+    {
+        try {
+            TaxLane::calculateMany('calculatePayrollBatch', [['employees' => []]]);
+            $this->fail('Expected \InvalidArgumentException');
+        } catch (\InvalidArgumentException $e) {
+            // expected
+        }
+
+        $this->assertNull(CurlStub::request());
+    }
+
+    public function testCalculateManyWithAnUnknownMethodThrowsInvalidArgumentWithNoNetworkCall(): void
+    {
+        try {
+            TaxLane::calculateMany('notAMethod', [['foo' => 'bar']]);
+            $this->fail('Expected \InvalidArgumentException');
+        } catch (\InvalidArgumentException $e) {
+            // expected
+        }
+
+        $this->assertNull(CurlStub::request());
+    }
+
+    public function testCalculateManyWithEmptyInputsReturnsEmptyArrayWithNoNetworkCall(): void
+    {
+        $results = TaxLane::calculateMany('calculateVat', []);
+
+        $this->assertSame([], $results);
+        $this->assertNull(CurlStub::request());
+        $this->assertSame(0, CurlStub::maxConcurrentHandles());
+    }
+
+    public function testCalculateManyInFakeModeResolvesEachItemInOrderWithNoNetworkCalls(): void
+    {
+        TaxLane::fake(['calculateVat' => ['net' => 100_000, 'vat' => 7_500, 'gross' => 107_500]]);
+
+        $results = TaxLane::calculateMany('calculateVat', [
+            ['amount' => 100_000, 'mode' => 'exclusive'],
+            ['amount' => 200_000, 'mode' => 'exclusive'],
+        ]);
+
+        $this->assertSame(['net' => 100_000, 'vat' => 7_500, 'gross' => 107_500], $results[0]['data']);
+        $this->assertSame(['net' => 100_000, 'vat' => 7_500, 'gross' => 107_500], $results[1]['data']);
+
+        $calls = TaxLane::recorded();
+        $this->assertCount(2, $calls);
+        $this->assertSame('calculateVat', $calls[0]['method']);
+        $this->assertSame(['amount' => 100_000, 'mode' => 'exclusive'], $calls[0]['input']);
+        $this->assertSame('calculateVat', $calls[1]['method']);
+        $this->assertSame(['amount' => 200_000, 'mode' => 'exclusive'], $calls[1]['input']);
+
+        $this->assertNull(CurlStub::request());
+    }
+
+    public function testCalculateManyInFakeModeIsolatesAFakeErrorPerItem(): void
+    {
+        TaxLane::fake(['calculateVat' => TaxLane::fakeError(400, 'amount is required')]);
+
+        $results = TaxLane::calculateMany('calculateVat', [
+            ['amount' => 100_000, 'mode' => 'exclusive'],
+            ['amount' => -1, 'mode' => 'exclusive'],
+        ]);
+
+        $this->assertInstanceOf(TaxLaneApiException::class, $results[0]);
+        $this->assertSame(400, $results[0]->getCode());
+        $this->assertInstanceOf(TaxLaneApiException::class, $results[1]);
+        $this->assertSame(400, $results[1]->getCode());
+    }
+
+    public function testCalculateManyWithEveryItemExhaustingTheTransientRetryBudgetThrowsTheSameTerminalShapePostDoes(): void
+    {
+        // A single queued 500 repeats for every handle (CurlStub's
+        // documented "last entry repeats" convention), so every item in
+        // this two-item batch independently exhausts MAX_TRANSIENT_RETRIES
+        // across 3 waves -- the identical stub sequence
+        // testThreeConsecutiveFiveHundredsThrowTaxLaneApiExceptionAfterTheThirdAttempt
+        // already proves terminates post() the same way for one request.
+        CurlStub::respond(500, json_encode(['error' => 'Internal Server Error']));
+
+        $results = TaxLane::calculateMany('calculateVat', [
+            ['amount' => 100, 'mode' => 'exclusive'],
+            ['amount' => 200, 'mode' => 'exclusive'],
+        ]);
+
+        foreach ($results as $result) {
+            $this->assertInstanceOf(TaxLaneApiException::class, $result);
+            $this->assertSame(500, $result->getCode());
+        }
     }
 }

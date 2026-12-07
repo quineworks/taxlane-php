@@ -25,30 +25,52 @@ namespace TaxLane;
 final class CurlStub
 {
     /**
-     * Queued results, consumed one-per-call by curl_exec() -- a retry test
-     * queues two (e.g. 429 then 200) via two respond() calls, or interleaves
-     * fail() and respond() to simulate a connection failure followed by a
-     * success; a test that only queues one entry keeps getting that same
-     * single entry repeated on every call, so every pre-existing
-     * single-entry test keeps working unchanged. Each entry is either a
-     * response (`respond()`) or a connection failure (`fail()`), the latter
-     * distinguished by having an `error` key and no `status` key.
+     * Queued results, consumed one-per-handle (at curl_init() time, see
+     * nextResult()) -- a retry test queues two (e.g. 429 then 200) via two
+     * respond() calls, or interleaves fail() and respond() to simulate a
+     * connection failure followed by a success; a test that only queues one
+     * entry keeps getting that same single entry repeated on every call, so
+     * every pre-existing single-entry test keeps working unchanged. Each
+     * entry is either a response (`respond()`) or a connection failure
+     * (`fail()`), the latter distinguished by having an `error` key and no
+     * `status` key.
      *
      * @var array<int, array{status: int, body: string, headers: array<string, string>}|array{error: string}>
      */
     private static array $responseQueue = [];
-    /** @var array{status: int, body: string, headers: array<string, string>}|array{error: string}|null the result curl_exec() most recently served */
-    private static ?array $lastResult = null;
     /** @var array{url: string, body: string}|null */
     private static ?array $request = null;
     /** @var list<array{url: string, body: string}> every request made, in order (chunking regression coverage) */
     private static array $requests = [];
-    /** @var callable|null */
-    private static $headerFunction = null;
     /** @var array<int, mixed>|null the exact options last passed to curl_setopt_array() */
     private static ?array $options = null;
     /** @var array<int, int> microsecond values passed to usleep() in call order */
     private static array $usleepCalls = [];
+
+    // Per-handle state below -- assigned at curl_init() time (one handle per
+    // logical request, whether driven by curl_exec() or curl_multi_*), so
+    // curl_getinfo()/curl_error()/curl_multi_getcontent() can each answer
+    // for *their* handle specifically instead of a single global "last
+    // result" that only ever worked for one request in flight at a time.
+    private static int $handleCounter = 0;
+    /** @var array<string, array{status: int, body: string, headers: array<string, string>}|array{error: string}> keyed by handle id */
+    private static array $handleResults = [];
+    /** @var array<string, callable> keyed by handle id */
+    private static array $headerFunctions = [];
+
+    // curl_multi_* state -- keyed by multi-handle id. A real curl_multi
+    // overlaps handles' network I/O; this stub has no actual I/O to
+    // overlap, so curl_multi_exec() below completes every handle it's
+    // given immediately, and $maxConcurrentHandles tracks the one thing
+    // that actually matters for calculateMany()'s correctness: how many
+    // handles were ever added-but-not-yet-removed from a multi handle at
+    // once (BATCH_CONCURRENCY's ceiling).
+    /** @var array<string, array{pending: list<string>, completed: list<string>}> */
+    private static array $multiHandles = [];
+    private static int $multiHandleCounter = 0;
+    /** @var array<string, int> */
+    private static array $activeHandleCounts = [];
+    private static int $maxConcurrentHandles = 0;
 
     /**
      * @param array<string, string|null> $headers defaults to the three
@@ -93,8 +115,8 @@ final class CurlStub
     /**
      * Every request made since the last reset(), in order -- chunking
      * regression coverage (a chunked calculatePayrollBatch() call makes
-     * more than one), where request()/$lastResult above only ever reflect
-     * the single most recent one.
+     * more than one), where request() above only ever reflects the single
+     * most recent one.
      *
      * @return list<array{url: string, body: string}>
      */
@@ -109,15 +131,31 @@ final class CurlStub
         return self::$usleepCalls;
     }
 
+    /**
+     * The highest number of curl_multi handles simultaneously added-but-
+     * not-yet-removed from any one multi handle since the last reset() --
+     * the actual correctness property calculateMany()'s
+     * BATCH_CONCURRENCY ceiling exists to guarantee.
+     */
+    public static function maxConcurrentHandles(): int
+    {
+        return self::$maxConcurrentHandles;
+    }
+
     public static function reset(): void
     {
         self::$responseQueue = [];
-        self::$lastResult = null;
         self::$request = null;
         self::$requests = [];
-        self::$headerFunction = null;
         self::$options = null;
         self::$usleepCalls = [];
+        self::$handleCounter = 0;
+        self::$handleResults = [];
+        self::$headerFunctions = [];
+        self::$multiHandles = [];
+        self::$multiHandleCounter = 0;
+        self::$activeHandleCounts = [];
+        self::$maxConcurrentHandles = 0;
     }
 
     /**
@@ -140,9 +178,9 @@ final class CurlStub
      * @internal used by the curl_* stub functions below -- curl_init()
      *     calls this with $isNewRequest=true (one fresh $requests entry per
      *     actual curl_init() call, i.e. per logical HTTP request a chunked
-     *     calculatePayrollBatch() makes), curl_setopt_array() calls it
-     *     again with $isNewRequest=false once it has the real POST body,
-     *     updating that same entry in place.
+     *     calculatePayrollBatch() or a calculateMany() wave makes),
+     *     curl_setopt_array() calls it again with $isNewRequest=false once
+     *     it has the real POST body, updating that same entry in place.
      */
     public static function recordRequest(string $url, string $body, bool $isNewRequest = false): void
     {
@@ -154,50 +192,60 @@ final class CurlStub
         }
     }
 
-    /** @internal used by the curl_* stub functions below */
-    public static function setHeaderFunction(?callable $fn): void
+    /**
+     * @internal used by curl_init() -- allocates a fresh handle id and
+     *     eagerly assigns it the next queued result (see $responseQueue's
+     *     own docblock for the consume-one-per-handle, repeat-the-last
+     *     convention). Eager assignment at creation time, rather than at
+     *     curl_exec()/curl_multi_exec() time, is what lets several handles
+     *     exist at once (calculateMany()'s wave) and still consume the
+     *     queue in the same creation order a purely serial curl_exec()
+     *     caller already relied on.
+     */
+    public static function newHandle(): string
     {
-        self::$headerFunction = $fn;
+        self::$handleCounter++;
+        $handle = 'taxlane-stub-handle-' . self::$handleCounter;
+        self::$handleResults[$handle] = self::nextResult();
+        return $handle;
     }
 
     /** @internal used by the curl_* stub functions below */
-    public static function headerFunction(): ?callable
+    public static function setHeaderFunction(string $handle, ?callable $fn): void
     {
-        return self::$headerFunction;
+        if ($fn !== null) {
+            self::$headerFunctions[$handle] = $fn;
+        }
+    }
+
+    /** @internal used by the curl_* stub functions below */
+    public static function headerFunctionFor(string $handle): ?callable
+    {
+        return self::$headerFunctions[$handle] ?? null;
     }
 
     /**
-     * @internal used by curl_error() to read the error of the result
-     *     curl_exec() most recently served via nextResult() -- null unless
-     *     that result was a fail()'d entry.
+     * @internal used by curl_error()/curl_getinfo()/curl_exec()/
+     *     curl_multi_getcontent() to read the result queued for $handle at
+     *     curl_init() time.
+     * @return array{status: int, body: string, headers: array<string, string>}|array{error: string}|null
      */
-    public static function pendingError(): ?string
+    public static function resultFor(string $handle): ?array
     {
-        return self::$lastResult['error'] ?? null;
+        return self::$handleResults[$handle] ?? null;
     }
 
     /**
-     * @internal used by curl_exec() to consume the next queued result --
-     *     shifts it off the queue unless it's the last one, in which case
-     *     it repeats (see $responseQueue's own docblock).
+     * @internal used by newHandle() -- shifts the next entry off the queue
+     *     unless it's the last one, in which case it repeats (see
+     *     $responseQueue's own docblock).
+     * @return array{status: int, body: string, headers: array<string, string>}|array{error: string}|null
      */
-    public static function nextResult(): ?array
+    private static function nextResult(): ?array
     {
-        self::$lastResult = count(self::$responseQueue) > 1
+        return count(self::$responseQueue) > 1
             ? array_shift(self::$responseQueue)
             : (self::$responseQueue[0] ?? null);
-        return self::$lastResult;
-    }
-
-    /**
-     * @internal used by curl_getinfo() to read the status of the response
-     *     curl_exec() most recently served via nextResult() -- null if that
-     *     result was a fail()'d entry instead. Does not advance the queue
-     *     itself.
-     */
-    public static function pendingResponse(): ?array
-    {
-        return isset(self::$lastResult['error']) ? null : self::$lastResult;
     }
 
     /** @internal used by the usleep() stub below */
@@ -205,12 +253,93 @@ final class CurlStub
     {
         self::$usleepCalls[] = $microseconds;
     }
+
+    /** @internal used by curl_multi_init() */
+    public static function newMultiHandle(): string
+    {
+        self::$multiHandleCounter++;
+        $mh = 'taxlane-stub-multi-' . self::$multiHandleCounter;
+        self::$multiHandles[$mh] = ['pending' => [], 'completed' => []];
+        self::$activeHandleCounts[$mh] = 0;
+        return $mh;
+    }
+
+    /** @internal used by curl_multi_add_handle() */
+    public static function addToMulti(string $mh, string $handle): void
+    {
+        self::$multiHandles[$mh]['pending'][] = $handle;
+        self::$activeHandleCounts[$mh]++;
+        self::$maxConcurrentHandles = max(self::$maxConcurrentHandles, self::$activeHandleCounts[$mh]);
+    }
+
+    /** @internal used by curl_multi_remove_handle() */
+    public static function removeFromMulti(string $mh, string $handle): void
+    {
+        self::$activeHandleCounts[$mh] = max(0, (self::$activeHandleCounts[$mh] ?? 0) - 1);
+    }
+
+    /**
+     * @internal used by curl_multi_exec() -- the stub has no real I/O to
+     *     wait on, so every handle added to $mh is "done" the moment this
+     *     is first called for it. Always returns 0 (nothing still running)
+     *     since nothing is ever left pending after this call.
+     */
+    public static function execMulti(string $mh): int
+    {
+        foreach (self::$multiHandles[$mh]['pending'] as $handle) {
+            // Real curl invokes CURLOPT_HEADERFUNCTION as a transfer's
+            // headers arrive, which for curl_multi_* happens during
+            // curl_multi_exec() -- not later, when curl_multi_info_read()
+            // merely reports the transfer as done. Firing it here (rather
+            // than from readMultiInfo()) keeps that timing, and matches
+            // what the single-handle curl_exec() stub above already does.
+            $result = self::resultFor($handle);
+            $headerFunction = self::headerFunctionFor($handle);
+            if ($headerFunction !== null && !isset($result['error'])) {
+                foreach ($result['headers'] ?? [] as $name => $value) {
+                    $headerFunction($handle, "{$name}: {$value}\r\n");
+                }
+            }
+            self::$multiHandles[$mh]['completed'][] = $handle;
+        }
+        self::$multiHandles[$mh]['pending'] = [];
+        return 0;
+    }
+
+    /**
+     * @internal used by curl_multi_info_read()
+     * @return array{msg: int, result: int, handle: string}|false
+     */
+    public static function readMultiInfo(string $mh, ?int &$msgsInQueue): array|false
+    {
+        if (self::$multiHandles[$mh]['completed'] === []) {
+            $msgsInQueue = 0;
+            return false;
+        }
+
+        $handle = array_shift(self::$multiHandles[$mh]['completed']);
+        $msgsInQueue = count(self::$multiHandles[$mh]['completed']);
+        $result = self::resultFor($handle);
+
+        return [
+            'msg' => \CURLMSG_DONE,
+            'result' => isset($result['error']) ? \CURLE_COULDNT_RESOLVE_HOST : \CURLE_OK,
+            'handle' => $handle,
+        ];
+    }
+
+    /** @internal used by curl_multi_close() */
+    public static function closeMulti(string $mh): void
+    {
+        unset(self::$multiHandles[$mh], self::$activeHandleCounts[$mh]);
+    }
 }
 
 function curl_init(string $url)
 {
+    $handle = CurlStub::newHandle();
     CurlStub::recordRequest($url, '', isNewRequest: true);
-    return 'taxlane-stub-handle';
+    return $handle;
 }
 
 /** @param array<int, mixed> $options */
@@ -222,20 +351,20 @@ function curl_setopt_array($ch, array $options): bool
         CurlStub::recordRequest($request['url'], (string) $options[\CURLOPT_POSTFIELDS]);
     }
     if (array_key_exists(\CURLOPT_HEADERFUNCTION, $options)) {
-        CurlStub::setHeaderFunction($options[\CURLOPT_HEADERFUNCTION]);
+        CurlStub::setHeaderFunction($ch, $options[\CURLOPT_HEADERFUNCTION]);
     }
     return true;
 }
 
 function curl_exec($ch)
 {
-    $result = CurlStub::nextResult();
+    $result = CurlStub::resultFor($ch);
 
     if (isset($result['error'])) {
         return false;
     }
 
-    $headerFunction = CurlStub::headerFunction();
+    $headerFunction = CurlStub::headerFunctionFor($ch);
     if ($headerFunction !== null) {
         foreach ($result['headers'] ?? [] as $name => $value) {
             $headerFunction($ch, "{$name}: {$value}\r\n");
@@ -246,9 +375,10 @@ function curl_exec($ch)
 }
 
 // Shadows the global usleep() the same way the curl_* functions above
-// shadow theirs (see this file's own docblock) -- TaxLane::post()'s retry
-// loop calls usleep() unqualified, so tests assert it was called with the
-// expected microsecond value instead of actually waiting.
+// shadow theirs (see this file's own docblock) -- TaxLane::post()'s and
+// TaxLane::calculateMany()'s retry loops call usleep() unqualified, so
+// tests assert it was called with the expected microsecond value instead
+// of actually waiting.
 function usleep(int $microseconds): void
 {
     CurlStub::recordUsleepCall($microseconds);
@@ -256,14 +386,58 @@ function usleep(int $microseconds): void
 
 function curl_error($ch): string
 {
-    return CurlStub::pendingError() ?? '';
+    return CurlStub::resultFor($ch)['error'] ?? '';
 }
 
 function curl_getinfo($ch, int $option)
 {
-    return CurlStub::pendingResponse()['status'] ?? 0;
+    return CurlStub::resultFor($ch)['status'] ?? 0;
 }
 
 function curl_close($ch): void
 {
+}
+
+function curl_multi_init()
+{
+    return CurlStub::newMultiHandle();
+}
+
+function curl_multi_add_handle($mh, $ch): int
+{
+    CurlStub::addToMulti($mh, $ch);
+    return \CURLM_OK;
+}
+
+function curl_multi_remove_handle($mh, $ch): int
+{
+    CurlStub::removeFromMulti($mh, $ch);
+    return \CURLM_OK;
+}
+
+function curl_multi_exec($mh, &$stillRunning): int
+{
+    $stillRunning = CurlStub::execMulti($mh);
+    return \CURLM_OK;
+}
+
+function curl_multi_select($mh, float $timeout = 1.0): int
+{
+    return 0;
+}
+
+/** @return array{msg: int, result: int, handle: string}|false */
+function curl_multi_info_read($mh, &$msgsInQueue = null)
+{
+    return CurlStub::readMultiInfo($mh, $msgsInQueue);
+}
+
+function curl_multi_getcontent($ch): ?string
+{
+    return CurlStub::resultFor($ch)['body'] ?? null;
+}
+
+function curl_multi_close($mh): void
+{
+    CurlStub::closeMulti($mh);
 }

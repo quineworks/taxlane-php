@@ -1,5 +1,14 @@
 # README section-nav candidates
 
+**Resolved — Candidate B shipped.** `tax-lane#3635` landed Candidate B
+(the collapsible `<details><summary>Contents</summary>` block) in
+`sdk-php/README.md`, synced here in `f63fb6a` ("Add collapsible Contents
+block to sdk-php/README.md (#3635)"). This repo's live `README.md` already
+has that exact block, collapsed by default, right after the intro bullets
+and before `## Install`. The three candidates below are kept as the
+historical record of what was considered, not an open choice — don't
+re-propose a second section-nav scheme on top of the one already shipped.
+
 Three candidates for navigating `README.md`'s top-level (non-endpoint)
 sections — see the paired issue for the gap this addresses. Open each
 `.html` file directly or view the matching PNG under `screenshots/`.
@@ -72,8 +81,9 @@ description (see "Landing this for real" below).
   constants paragraph, before `## Install`. Smallest footprint (wraps to
   ~2 lines), lowest maintenance (just section names, no nesting), doesn't
   touch or duplicate the existing Endpoints index table.
-- **B — collapsible Contents block**: a native GitHub `<details><summary>
-  Contents</summary>` block in the same spot, collapsed by default
+- **B — collapsible Contents block** (shipped): a native GitHub
+  `<details><summary>Contents</summary>` block in the same spot, collapsed
+  by default
   (`screenshots/candidate-b-collapsible-contents-collapsed.png` is the
   state a reader actually sees first;
   `screenshots/candidate-b-collapsible-contents.png` shows it expanded,
@@ -96,8 +106,10 @@ description (see "Landing this for real" below).
 Same constraint the prior `readme-navigation` pass hit, confirmed again
 from `README.md`'s own `## Distribution` section: *"This README's source
 of truth is `quineworks/tax-lane`'s `sdk-php/` directory ... Don't edit
-this copy directly — the next sync will overwrite it."* This run is scoped
-to `quineworks/taxlane-php` only, so these are candidates only — landing
-a pick for real needs a follow-up engineering ticket against
-`quineworks/tax-lane`'s `sdk-php/README.md` (same two-step pattern `#22`
-used: `tax-lane#3041` landed that pass's Candidate B).
+this copy directly — the next sync will overwrite it."* This run was
+scoped to `quineworks/taxlane-php` only, so these were candidates only at
+the time — landing a pick for real needed a follow-up engineering ticket
+against `quineworks/tax-lane`'s `sdk-php/README.md` (same two-step pattern
+`#22` used: `tax-lane#3041` landed that pass's Candidate B). That follow-up
+has since happened: `tax-lane#3635` landed this pass's Candidate B and
+it's now live (see the note at the top of this file).

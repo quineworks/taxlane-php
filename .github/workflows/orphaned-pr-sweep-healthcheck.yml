@@ -57,15 +57,19 @@
 # `created_at` (when GitHub Actions first recognized the workflow file on
 # the default branch) as the staleness baseline whenever there's no
 # completed run yet -- same threshold, same recovery action.
+#
+# platform#5048: the `pull_request`-triggered copy of this step moved to
+# `.github/workflows/pr-guard-checks.yml` (the pull_request-event guard-
+# check consolidation); this file's own `pull_request:`/`issues:` triggers
+# are dropped accordingly, leaving `schedule:`/`workflow_dispatch:` as the
+# defense-in-depth path. A follow-up sub-issue adds the same step into its
+# own issues-event mega-workflow, gated on `issues:` -- no further edits
+# needed here for that.
 name: orphaned-pr-sweep-healthcheck
 
 on:
   schedule:
     - cron: "5,20,35,50 * * * *"
-  issues:
-    types: [opened, labeled, unlabeled, closed]
-  pull_request:
-    types: [opened, synchronize, reopened, closed]
   workflow_dispatch: {}
 
 permissions:

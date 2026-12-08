@@ -27,10 +27,11 @@
 # is skipped: that's tracking-parent-auto-closer.yml's (#561) own closing
 # decision to make, with its own deliberate hold escape hatch.
 #
-# Cadence: every 20 minutes, comfortably inside the "within the hour"
-# bar #4907 sets, with margin for a transient failure to retry on the next
-# tick — same cost-conscious reasoning as orphaned-pr-sweep.yml's 15-minute
-# interval for a similarly rare, low-volume sweep.
+# Cadence: every 30 minutes (widened from 20min, platform#5041, CEO
+# cost-reduction directive) -- still well inside the "within the hour"
+# bar #4907 sets, with one full retry tick of margin for a transient
+# failure before the hour is up, same ratio stale-open-issue-sweep.yml
+# already uses against its own (longer) 2h idle bar.
 #
 # Propagated to every product repo by sync-governance-workflows.yml +
 # bootstrap-product-repo.sh (not denylisted — this needs to run in every
@@ -54,7 +55,7 @@ name: merged-issue-sweep
 
 on:
   schedule:
-    - cron: "*/20 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:

@@ -63,7 +63,7 @@ final class TaxLane
     // installed. Needed here, unlike the JS/Python SDKs: ext-curl sends no
     // User-Agent at all by default, where fetch/urllib both already send a
     // non-blank one.
-    public const VERSION = '0.1.107';
+    public const VERSION = '0.1.108';
 
     private function __construct()
     {

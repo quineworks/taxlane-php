@@ -50,7 +50,7 @@ jobs:
     # lifted 2026-12-04 (platform#4913) -- skip-list removed.
     if: |
       github.event.workflow_run.conclusion == 'failure'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'self-hosted' && 'ondemand-x86_64' || 'ubuntu-latest' }}
     steps:
       - uses: aws-actions/configure-aws-credentials@v4
         with:

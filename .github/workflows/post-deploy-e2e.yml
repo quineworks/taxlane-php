@@ -31,9 +31,12 @@
 # repo's own differently-named env var just works without touching this
 # file -- zero blinkblocks-specific naming anywhere below.
 #
-# TaxLane dev freeze (CEO directive 2026-11-10, platform#3590/#3592) lifted
-# 2026-12-04 (platform#4913) -- the three-repo skip-list this used to carry
-# alongside qa-fixtures-wake.yml's is gone.
+# TaxLane dev freeze (CEO directive 2026-11-10, platform#3590/#3592), lifted
+# 2026-12-04 (platform#4913), re-frozen 2026-12-08 (platform#5105): same
+# three-repo skip-list qa-fixtures-wake.yml already carries, per blinkblocks
+# #66's explicit constraint -- belt-and-suspenders, since none of those
+# repos define an "e2e" script today anyway, so the discover step's own
+# no-op already covers them in practice.
 #
 # The discover step itself runs on the runner's own pre-installed node
 # (same pattern as every other platform *-check.yml), NOT actions/setup-node
@@ -77,7 +80,8 @@ jobs:
   e2e:
     name: post-deploy-e2e
     if: |
-      github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') &&
+      !contains(fromJSON('["quineworks/tax-lane", "quineworks/taxlane-wp", "quineworks/taxlane-php"]'), github.repository)
     runs-on: ${{ github.repository == 'quineworks/blinkblocks' && 'ondemand-x86_64-isolated' || 'ondemand-x86_64' }}
     steps:
       - uses: actions/checkout@v4

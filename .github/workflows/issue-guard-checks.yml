@@ -1,0 +1,719 @@
+# platform#5049 (parent #5041/#5038, CEO cost-reduction directive):
+# consolidates all 6 standalone `issues`-triggered guard-check workflows
+# into one workflow with one job on a single `ondemand-x86_64` runner,
+# running every check as a sequential step instead of up to 6 separate
+# job-starts per issue event. Every step below is moved verbatim (env/run
+# body unchanged) from its own former file -- none of the 6 checks was
+# dropped, only consolidated; see each step's own comment for which former
+# file/issue it traces to.
+#
+# None of the 6 is platform-only (unlike several of the `pull_request`-
+# triggered checks #5048 absorbed into pr-guard-checks.yml) -- all 6 are
+# already synced verbatim to every product repo by
+# sync-governance-workflows.yml/bootstrap-product-repo.sh, so this file
+# needs no `github.repository ==` gating on any step.
+#
+# Two of the 6 are copies, not moves, since their source files are shared
+# with the sibling `pull_request`-event sub-issue (#5048) and must not be
+# edited again here:
+#   - issue-close-enforcer.yml: only its `issues`-gated self-heal step is
+#     absorbed (as a step below); the original file already dropped its
+#     `pull_request:` trigger in #5048 and is now `issues`-only. Not
+#     deleted here -- its remaining content (the `issues: closed` self-heal)
+#     moves into this mega-workflow, so the whole file is now dead weight
+#     and gets deleted.
+#   - orphaned-pr-sweep-healthcheck.yml: its one step doesn't branch on
+#     event type, so it's copied here verbatim (gated on the same `issues`
+#     types the original used to list: opened, labeled, unlabeled, closed)
+#     exactly as #5048's own copy did for `pull_request`. The original file
+#     already dropped its `issues:`/`pull_request:` triggers in #5048,
+#     leaving it `schedule:` + `workflow_dispatch:`-only -- not edited
+#     again here.
+#
+# Architecture (same shape as pr-guard-checks.yml/#5048):
+#   - One shared `actions/checkout@v4` up top (status.yml's/
+#     tracking-parent-auto-closer.yml's/tracking-parent-hold-guard.yml's
+#     steps `require()` repo-local scripts; issue-close-enforcer's/
+#     label-enforcer's/orphaned-pr-sweep-healthcheck's steps only call
+#     `gh`/`aws` and need no repo content, but a single always-run checkout
+#     is simpler than conditioning it).
+#   - `permissions:` is the union of everything the 6 original workflows
+#     needed: id-token: write, contents: read, issues: write,
+#     pull-requests: read, actions: write.
+#   - `concurrency.cancel-in-progress: false` (not true, unlike most of the
+#     originals): a mid-flight cancel of this single merged job would be
+#     all-or-nothing and could cut off e.g. tracking-parent-hold-guard's
+#     reopen-and-relabel partway through. Each individual step already has
+#     its own internal dedupe/idempotency (marker labels, re-derivation from
+#     live state), which is what actually made `cancel-in-progress: true`
+#     safe for the originals -- not the setting itself -- so a stale/
+#     duplicate run finishing late here is equally harmless.
+#   - Each step reproduces its original workflow's `on.issues.types` filter
+#     (plus any job-level `if:` the original had, e.g.
+#     tracking-parent-auto-closer.yml's) as a per-step `if:`. The new
+#     workflow's own trigger is the union of every original's `types` list:
+#     opened, labeled, unlabeled, closed, reopened.
+#   - Every step's `if:` leads with `(success() || failure())`, same reason
+#     as pr-guard-checks.yml: a failure in one check (e.g. label-enforcer)
+#     must not implicitly skip every step after it in the job (GitHub ANDs
+#     each unconditioned `if:` with `success()` of all prior steps by
+#     default) -- that would silently drop unrelated downstream checks
+#     (status.yml's recompute, tracking-parent-auto-closer/hold-guard).
+#     "Release status lock" is the one exception (needs `always()`, which
+#     already subsumes `success() || failure()`, so it's left as-is).
+name: issue-guard-checks
+
+on:
+  issues:
+    types: [opened, labeled, unlabeled, closed, reopened]
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+  pull-requests: read
+  actions: write
+
+concurrency:
+  group: issue-guard-checks-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  guard-checks:
+    name: issue-guard-checks
+    runs-on: ondemand-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      # --- from issue-close-enforcer.yml (#522, platform#4906/#5048) ---
+      - name: Self-heal — remove stale needs-close-check marker when the issue closes
+        if: (success() || failure()) && github.event.action == 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          retry() {
+            for attempt in 1 2 3 4 5; do
+              "$@" && return 0
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+
+          view_issue() {
+            gh issue view "$ISSUE_NUMBER" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")' \
+              > /tmp/issue-close-enforcer-labels.txt 2> /tmp/issue-close-enforcer-view.err
+          }
+
+          if ! retry view_issue; then
+            # A closed issue that's since been deleted resolves to a permanent
+            # GraphQL "could not resolve"/REST 410, not the transient 5xx this
+            # retry wrapper targets — there's no marker left to remove on a
+            # deleted issue, so treat it as nothing-to-do rather than failing.
+            if grep -qi 'could not resolve to an issue or pull request\|this issue was deleted' /tmp/issue-close-enforcer-view.err; then
+              echo "Issue #${ISSUE_NUMBER} no longer resolvable (deleted) — nothing to self-heal." >&2
+              exit 0
+            fi
+            echo "::error::gh issue view failed after 5 attempts (transient GitHub API 5xx) — #2195" >&2
+            cat /tmp/issue-close-enforcer-view.err >&2
+            exit 1
+          fi
+          LABELS=$(cat /tmp/issue-close-enforcer-labels.txt)
+          if echo ",${LABELS}," | grep -q ',needs-close-check,'; then
+            if ! retry gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label needs-close-check; then
+              echo "::error::gh issue edit --remove-label failed after 5 attempts (transient GitHub API 5xx) — #2195" >&2
+              exit 1
+            fi
+          fi
+
+      # --- from label-enforcer.yml (#83/#85), steps below ---
+      - name: Ensure the needs-label marker exists
+        if: (success() || failure()) && contains(fromJSON('["opened","labeled","unlabeled"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh label create needs-label \
+            --repo "$REPO" \
+            --color fbca04 \
+            --description "No agent-<role> label found; flagged by label-enforcer.yml (issue #85)" \
+            --force
+
+      - name: Check label state
+        id: label_enforcer_check
+        if: (success() || failure()) && contains(fromJSON('["opened","labeled","unlabeled"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          # An issue can be transferred to another repo between this job being
+          # queued and this step running (#176 -> quineworks/tax-app#7) — the
+          # number no longer resolves in $REPO at all. That's not a labeling
+          # gap, it's just not this repo's issue anymore, so treat it as a
+          # no-op rather than a hard failure.
+          if ! LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")' 2>err.txt); then
+            if grep -qi "could not resolve to an issue" err.txt; then
+              echo "Issue #${ISSUE_NUMBER} no longer exists in ${REPO} (likely transferred to another repo) — nothing to enforce, skipping." >&2
+              echo "has_role=true" >> "$GITHUB_OUTPUT"
+              echo "has_marker=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cat err.txt >&2
+            exit 1
+          fi
+          echo "Current labels: ${LABELS}" >&2
+
+          HAS_ROLE=false
+          if echo ",${LABELS}," | grep -qE ',agent-[a-z-]+,'; then
+            HAS_ROLE=true
+          fi
+          HAS_MARKER=false
+          if echo ",${LABELS}," | grep -q ',needs-label,'; then
+            HAS_MARKER=true
+          fi
+
+          echo "has_role=${HAS_ROLE}" >> "$GITHUB_OUTPUT"
+          echo "has_marker=${HAS_MARKER}" >> "$GITHUB_OUTPUT"
+
+      - name: Self-heal — remove stale needs-label marker once an agent-<role> label lands
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","labeled","unlabeled"]'), github.event.action) &&
+          steps.label_enforcer_check.outputs.has_role == 'true' && steps.label_enforcer_check.outputs.has_marker == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label needs-label
+
+      - name: Flag — apply needs-label marker and comment
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","labeled","unlabeled"]'), github.event.action) &&
+          steps.label_enforcer_check.outputs.has_role == 'false' && steps.label_enforcer_check.outputs.has_marker == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --add-label needs-label
+          gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body \
+            "No \`agent-<role>\` label found on this issue — it's invisible to anyone tracking ownership by label (see #83, #85). Routing to \`cto\` to label and own/route it."
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","labeled","unlabeled"]'), github.event.action) &&
+          steps.label_enforcer_check.outputs.has_role == 'false' && steps.label_enforcer_check.outputs.has_marker == 'false'
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Enqueue cto triage job (label-enforcer)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","labeled","unlabeled"]'), github.event.action) &&
+          steps.label_enforcer_check.outputs.has_role == 'false' && steps.label_enforcer_check.outputs.has_marker == 'false'
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+        # chat_id must match var.ceo_chat_ids in infra/variables.tf — GitHub
+        # Actions has no read access to Terraform state, so this list is
+        # kept in sync by hand (same note as request-review.yml).
+        run: |
+          BODY=$(jq -n \
+            --arg ctx "Issue #${ISSUE_NUMBER} (\"${ISSUE_TITLE}\") has no agent-<role> label — label-enforcer.yml flagged it. Read the issue, apply the correct agent-<role> label, and either own it or delegate it onward per normal CTO routing." \
+            '{role: "cto", context: $ctx, chat_id: "1952896608,5209713934", depth: 0}')
+          aws sqs send-message \
+            --queue-url https://sqs.us-east-1.amazonaws.com/324568509417/quineworks-work \
+            --message-body "$BODY"
+
+      # --- from orphaned-pr-sweep-healthcheck.yml (platform#4058/#4423),
+      # copied verbatim (same step body/env/run as the file itself and as
+      # #5048's own `pull_request`-gated copy in pr-guard-checks.yml) --
+      # this step's logic doesn't branch on event type at all. Gated on the
+      # same `issues` types the original file used to list. ---
+      - name: Re-dispatch orphaned-pr-sweep if it's gone quiet (issues-event copy)
+        if: (success() || failure()) && contains(fromJSON('["opened","labeled","unlabeled","closed"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          STALE_THRESHOLD_SECONDS=$((30 * 60))
+          NOW=$(date -u +%s)
+
+          IN_FLIGHT=$(gh api "repos/${REPO}/actions/workflows/orphaned-pr-sweep.yml/runs?per_page=10" \
+            --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+          if [[ "${IN_FLIGHT:-0}" -gt 0 ]]; then
+            echo "orphaned-pr-sweep already has a run queued/in progress -- nothing to do." >&2
+            exit 0
+          fi
+
+          LAST_COMPLETED=$(gh api "repos/${REPO}/actions/workflows/orphaned-pr-sweep.yml/runs?status=completed&per_page=1" \
+            --jq '.workflow_runs[0].created_at')
+          if [[ -z "$LAST_COMPLETED" || "$LAST_COMPLETED" == "null" ]]; then
+            # platform#4423: no completed run ever recorded is not "too
+            # early to tell" -- fall back to when the workflow file itself
+            # became active as the staleness baseline, so a schedule
+            # trigger that never fires even once in a brand-new repo still
+            # gets caught instead of silently skipped forever.
+            LAST_COMPLETED=$(gh api "repos/${REPO}/actions/workflows/orphaned-pr-sweep.yml" --jq '.created_at')
+            if [[ -z "$LAST_COMPLETED" || "$LAST_COMPLETED" == "null" ]]; then
+              echo "orphaned-pr-sweep workflow metadata unavailable -- skipping." >&2
+              exit 0
+            fi
+          fi
+
+          LAST_EPOCH=$(date -u -d "$LAST_COMPLETED" +%s)
+          AGE=$((NOW - LAST_EPOCH))
+          if (( AGE < STALE_THRESHOLD_SECONDS )); then
+            echo "orphaned-pr-sweep last completed ${AGE}s ago -- within threshold." >&2
+            exit 0
+          fi
+
+          echo "orphaned-pr-sweep hasn't completed a run in ${AGE}s (> ${STALE_THRESHOLD_SECONDS}s threshold) -- its schedule trigger likely silently stopped firing (platform#4058). Re-dispatching directly." >&2
+          gh workflow run orphaned-pr-sweep.yml --repo "$REPO" --ref main
+
+      # --- from status.yml (platform#1943/#2195/#3685), steps below.
+      # Checkout is already covered by this job's shared top-level step. ---
+      - name: Ensure the live-incident/component/severity labels exist
+        if: (success() || failure()) && contains(fromJSON('["labeled","unlabeled","closed","reopened"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          retry() {
+            for attempt in 1 2 3 4 5; do
+              "$@" && return 0
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+
+          if ! retry gh label create live-incident --repo "$REPO" --color b60205 \
+            --description "Active, user-facing degradation or outage — status.yml (platform#1943) picks this up automatically" --force; then
+            echo "::error::gh label create live-incident failed after 5 attempts (transient GitHub API 5xx)" >&2
+            exit 1
+          fi
+          if ! retry gh label create component:quineworks-site --repo "$REPO" --color 5319e7 \
+            --description "Incident affects quineworks.com — status.yml component mapping" --force; then
+            echo "::error::gh label create component:quineworks-site failed after 5 attempts (transient GitHub API 5xx)" >&2
+            exit 1
+          fi
+          if ! retry gh label create component:taxlane --repo "$REPO" --color 5319e7 \
+            --description "Incident affects TaxLane — status.yml component mapping" --force; then
+            echo "::error::gh label create component:taxlane failed after 5 attempts (transient GitHub API 5xx)" >&2
+            exit 1
+          fi
+          if ! retry gh label create severity:down --repo "$REPO" --color d93f0b \
+            --description "Full outage, not just degraded — status.yml renders the mapped component(s) as down" --force; then
+            echo "::error::gh label create severity:down failed after 5 attempts (transient GitHub API 5xx)" >&2
+            exit 1
+          fi
+
+      # Cheap early-exit before touching AWS/cross-repo APIs: most issue
+      # events on any repo have nothing to do with a live incident. A
+      # labeled/unlabeled event is relevant if the label itself is
+      # live-incident (add or remove), or if a component:*/severity:down
+      # label changed on an issue that currently carries live-incident. A
+      # closed/reopened event is relevant if the issue currently carries
+      # live-incident (labels persist through close/reopen).
+      - name: Decide whether this event needs a status.json recompute
+        id: status_gate
+        if: (success() || failure()) && contains(fromJSON('["labeled","unlabeled","closed","reopened"]'), github.event.action)
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          ISSUE_LABELS_JSON: ${{ toJSON(github.event.issue.labels) }}
+        run: |
+          HAS_LIVE_INCIDENT=$(jq -r '[.[] | select(.name == "live-incident")] | length > 0' <<<"$ISSUE_LABELS_JSON")
+
+          if [[ "$EVENT_ACTION" == "labeled" || "$EVENT_ACTION" == "unlabeled" ]]; then
+            if [[ "$LABEL_NAME" == "live-incident" ]]; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            elif [[ "$LABEL_NAME" == component:* || "$LABEL_NAME" == "severity:down" ]] && [[ "$HAS_LIVE_INCIDENT" == "true" ]]; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            # closed / reopened
+            if [[ "$HAS_LIVE_INCIDENT" == "true" ]]; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["labeled","unlabeled","closed","reopened"]'), github.event.action) &&
+          steps.status_gate.outputs.run == 'true'
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Fetch cross-repo GitHub token (status)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["labeled","unlabeled","closed","reopened"]'), github.event.action) &&
+          steps.status_gate.outputs.run == 'true'
+        # Reads the `github_token` field from the field-scoped secrets
+        # broker (platform#2276) -- see status.yml's own former header
+        # comment for why the plain `github.token` can't write cross-repo.
+        run: |
+          BROKER_RESPONSE=$(curl -fsS \
+            --aws-sigv4 "aws:amz:us-east-1:execute-api" \
+            --user "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" \
+            -H "x-amz-security-token: ${AWS_SESSION_TOKEN}" \
+            "https://r4c8q4snw0.execute-api.us-east-1.amazonaws.com/secret?field=github_token")
+          GITHUB_PAT=$(jq -r '.value' <<<"$BROKER_RESPONSE")
+          echo "::add-mask::${GITHUB_PAT}"
+          echo "GH_TOKEN=${GITHUB_PAT}" >> "$GITHUB_ENV"
+
+      # Guards the branch read-derive-write below against two of these runs
+      # (from any repo) racing each other — same pattern changelog.yml uses.
+      - name: Acquire status lock
+        id: status_lock
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["labeled","unlabeled","closed","reopened"]'), github.event.action) &&
+          steps.status_gate.outputs.run == 'true'
+        run: |
+          set +e
+          for i in $(seq 1 10); do
+            NOW=$(date -u +%s)
+            TTL=$((NOW + 60))
+            OUT=$(aws dynamodb put-item \
+              --table-name quineworks-state \
+              --item "{\"pk\": {\"S\": \"status-lock\"}, \"ttl\": {\"N\": \"${TTL}\"}}" \
+              --condition-expression "attribute_not_exists(pk) OR #ttl < :now" \
+              --expression-attribute-names '{"#ttl": "ttl"}' \
+              --expression-attribute-values "{\":now\": {\"N\": \"${NOW}\"}}" 2>&1)
+            if [[ $? -eq 0 ]]; then
+              echo "acquired=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ "$OUT" != *ConditionalCheckFailedException* ]]; then
+              echo "$OUT" >&2
+              exit 1
+            fi
+            sleep $(( (RANDOM % 5) + 1 ))
+          done
+          echo "Could not acquire status lock after 10 tries" >&2
+          exit 1
+
+      - name: Recompute and land status.json
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["labeled","unlabeled","closed","reopened"]'), github.event.action) &&
+          steps.status_gate.outputs.run == 'true'
+        env:
+          TRIGGER_ISSUE_JSON: ${{ toJSON(github.event.issue) }}
+        # Shared glue, platform#3685: scripts/status-sync-run.cjs holds the
+        # cross-repo fetch + derive + branch/PR-land logic, reused verbatim
+        # by status-resync.yml's scheduled safety-net run (same file,
+        # TRIGGER_ISSUE_JSON unset there instead of this event's issue).
+        run: node scripts/status-sync-run.cjs
+
+      - name: Release status lock
+        if: always() && steps.status_lock.outputs.acquired == 'true'
+        run: |
+          aws dynamodb delete-item \
+            --table-name quineworks-state \
+            --key '{"pk": {"S": "status-lock"}}'
+
+      # --- from tracking-parent-auto-closer.yml (platform#561/#564/#1064/
+      # #4252/#4294/#4301/#4310), steps below. Checkout is already covered
+      # by this job's shared top-level step. Job-level
+      # `if: github.event.action == 'closed' || github.event.label.name ==
+      # 'tracking-parent-hold'` folded into each step's own `if:` below,
+      # same as pr-guard-checks.yml folded design-review.yml's job-level
+      # `if:` into its own steps. ---
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["unlabeled","closed"]'), github.event.action) &&
+          (github.event.action == 'closed' || github.event.label.name == 'tracking-parent-hold')
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Fetch cross-repo GitHub token (tracking-parent-auto-closer)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["unlabeled","closed"]'), github.event.action) &&
+          (github.event.action == 'closed' || github.event.label.name == 'tracking-parent-hold')
+        # Reads the `github_token` field from the field-scoped secrets
+        # broker (platform#2276) — see tracking-parent-auto-closer.yml's own
+        # former header comment (platform#4294/#4301) for why the plain
+        # `github.token` can't see cross-repo sub-issues.
+        run: |
+          BROKER_RESPONSE=$(curl -fsS \
+            --aws-sigv4 "aws:amz:us-east-1:execute-api" \
+            --user "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" \
+            -H "x-amz-security-token: ${AWS_SESSION_TOKEN}" \
+            "https://r4c8q4snw0.execute-api.us-east-1.amazonaws.com/secret?field=github_token")
+          GITHUB_PAT=$(jq -r '.value' <<<"$BROKER_RESPONSE")
+          echo "::add-mask::${GITHUB_PAT}"
+          echo "GH_TOKEN=${GITHUB_PAT}" >> "$GITHUB_ENV"
+
+      - name: Check for a tracking parent and auto-close it if every sub-issue is closed
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["unlabeled","closed"]'), github.event.action) &&
+          (github.event.action == 'closed' || github.event.label.name == 'tracking-parent-hold')
+        env:
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          cat > /tmp/tracking-parent-auto-closer.js <<'NODE_EOF'
+          'use strict';
+          const { execFileSync } = require('child_process');
+          const { decideClose, resolveTarget, HOLD_BLOCKED_REASON } = require(process.env.GITHUB_WORKSPACE + '/scripts/tracking-parent-auto-closer.cjs');
+          const { fetchAllSubIssues, fetchExpectedTotal } = require(process.env.GITHUB_WORKSPACE + '/scripts/sub-issues-utils.cjs');
+
+          const REPO = process.env.REPO;
+          const ISSUE_NUMBER = process.env.ISSUE_NUMBER;
+          const EVENT_ACTION = process.env.EVENT_ACTION;
+
+          let parent = null;
+          if (EVENT_ACTION !== 'unlabeled') {
+            try {
+              const out = execFileSync('gh', ['api', `repos/${REPO}/issues/${ISSUE_NUMBER}/parent`], { encoding: 'utf8' });
+              parent = JSON.parse(out);
+            } catch (e) {
+              console.log(`#${ISSUE_NUMBER} has no parent issue — nothing to do.`);
+              process.exit(0);
+            }
+          }
+
+          const target = resolveTarget({ eventAction: EVENT_ACTION, repo: REPO, issueNumber: Number(ISSUE_NUMBER), parent });
+          if (!target) {
+            console.log('::warning::Parent response missing repository/number fields — nothing to do.');
+            process.exit(0);
+          }
+          const { repo: parentRepo, number: parentNumber } = target;
+
+          let targetIssue;
+          try {
+            const out = execFileSync('gh', ['api', `repos/${parentRepo}/issues/${parentNumber}`], { encoding: 'utf8' });
+            targetIssue = JSON.parse(out);
+          } catch (e) {
+            console.log(`::warning::Could not fetch ${parentRepo}#${parentNumber} itself ` +
+              `(likely a cross-repo token scope limit — see this workflow's header comment) — nothing done.`);
+            process.exit(0);
+          }
+
+          if (targetIssue.state === 'closed') {
+            console.log(`${parentRepo}#${parentNumber} is already closed — nothing to do.`);
+            process.exit(0);
+          }
+
+          const hasHoldLabel = Array.isArray(targetIssue.labels) &&
+            targetIssue.labels.some((l) => l.name === 'tracking-parent-hold');
+
+          let subIssues;
+          try {
+            subIssues = fetchAllSubIssues(parentRepo, parentNumber);
+          } catch (e) {
+            console.log(`::warning::Could not fetch sub-issues for parent ${parentRepo}#${parentNumber} ` +
+              `(likely a cross-repo token scope limit — see this workflow's header comment) — nothing done.`);
+            process.exit(0);
+          }
+
+          let expectedTotal;
+          try {
+            expectedTotal = fetchExpectedTotal(parentRepo, parentNumber);
+          } catch (e) {
+            console.log(`::warning::Could not verify the true sub-issue total for parent ` +
+              `${parentRepo}#${parentNumber} via GraphQL, so the fetched list's completeness ` +
+              `can't be confirmed — nothing done.`);
+            process.exit(0);
+          }
+
+          const { shouldClose, reason } = decideClose(subIssues, hasHoldLabel, expectedTotal);
+          console.log(`decideClose(${parentRepo}#${parentNumber}): shouldClose=${shouldClose} — ${reason}`);
+
+          if (!shouldClose) {
+            // platform#4310: the parent just became done-but-held (every
+            // sub-issue closed, hold label still present) in this very
+            // workflow run. Nudge its owning role immediately instead of
+            // waiting for `tracking_parent_sweep_dispatch()`'s daily cron
+            // tick to notice — that sweep stays as the unchanged backstop
+            // for whatever this event-driven path misses (e.g. a
+            // cross-repo trigger gap). `tracking_parent_hold_nudge()`
+            // (services/telegram-webhook/handler.py) independently
+            // re-derives the same decision via the exact helpers the daily
+            // sweep uses, so a stale/wrong read here can't cause a bad
+            // nudge — it can only, at worst, cost one no-op Lambda call.
+            if (reason === HOLD_BLOCKED_REASON) {
+              try {
+                execFileSync('aws', [
+                  'lambda', 'invoke',
+                  '--function-name', 'quineworks-tracking-parent-hold-nudge',
+                  '--cli-binary-format', 'raw-in-base64-out',
+                  '--payload', JSON.stringify({ repo: parentRepo, number: parentNumber }),
+                  '/tmp/tracking-parent-hold-nudge-response.json',
+                ], { stdio: 'inherit' });
+                console.log(require('fs').readFileSync('/tmp/tracking-parent-hold-nudge-response.json', 'utf8'));
+              } catch (e) {
+                console.log(`::warning::Event-driven nudge invoke failed for ${parentRepo}#${parentNumber} — ` +
+                  `the daily tracking-parent-sweep cron remains the backstop. ${e.message}`);
+              }
+            }
+            process.exit(0);
+          }
+
+          const closedList = subIssues.map((i) => '#' + i.number).join(', ');
+          const commentBody = `All linked sub-issue(s) verified closed via the native sub-issues API: ${closedList}. ` +
+            'Auto-closed by tracking-parent-auto-closer.yml (platform#561).';
+
+          try {
+            execFileSync('gh', [
+              'issue', 'close', String(parentNumber),
+              '--repo', parentRepo,
+              '--comment', commentBody,
+            ], { stdio: 'inherit' });
+            console.log(`Closed ${parentRepo}#${parentNumber}.`);
+          } catch (e) {
+            console.log(`::warning::Found ${parentRepo}#${parentNumber} closeable but could not close it ` +
+              `(likely a cross-repo token scope limit — see this workflow's header comment).`);
+            process.exit(0);
+          }
+          NODE_EOF
+          node /tmp/tracking-parent-auto-closer.js
+
+      # --- from tracking-parent-hold-guard.yml (platform#3253/#4252/#4294/
+      # #4301/#4605), steps below. Checkout is already covered by this
+      # job's shared top-level step. ---
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: (success() || failure()) && github.event.action == 'closed'
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Fetch cross-repo GitHub token (tracking-parent-hold-guard)
+        if: (success() || failure()) && github.event.action == 'closed'
+        # Reads the `github_token` field from the field-scoped secrets
+        # broker (platform#2276) — see tracking-parent-hold-guard.yml's own
+        # former header comment (platform#4294/#4301) for why the plain
+        # `github.token` can't see cross-repo sub-issues.
+        run: |
+          BROKER_RESPONSE=$(curl -fsS \
+            --aws-sigv4 "aws:amz:us-east-1:execute-api" \
+            --user "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" \
+            -H "x-amz-security-token: ${AWS_SESSION_TOKEN}" \
+            "https://r4c8q4snw0.execute-api.us-east-1.amazonaws.com/secret?field=github_token")
+          GITHUB_PAT=$(jq -r '.value' <<<"$BROKER_RESPONSE")
+          echo "::add-mask::${GITHUB_PAT}"
+          echo "GH_TOKEN=${GITHUB_PAT}" >> "$GITHUB_ENV"
+
+      - name: Detect and self-heal a tracking-parent-hold bypass
+        if: (success() || failure()) && github.event.action == 'closed'
+        env:
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          CLOSED_AT: ${{ github.event.issue.closed_at }}
+          CLOSED_BY: ${{ github.event.sender.login }}
+        run: |
+          cat > /tmp/tracking-parent-hold-guard.js <<'NODE_EOF'
+          'use strict';
+          const { execFileSync } = require('child_process');
+          const { decideBypass, decideRemediation } = require(process.env.GITHUB_WORKSPACE + '/scripts/tracking-parent-hold-guard.cjs');
+          const { fetchAllSubIssues, fetchExpectedTotal } = require(process.env.GITHUB_WORKSPACE + '/scripts/sub-issues-utils.cjs');
+
+          const REPO = process.env.REPO;
+          const ISSUE_NUMBER = process.env.ISSUE_NUMBER;
+          const CLOSED_AT = process.env.CLOSED_AT;
+          const CLOSED_BY = process.env.CLOSED_BY;
+
+          function fetchAllEvents(ownerRepo, number) {
+            const events = [];
+            let page = 1;
+            for (;;) {
+              const out = execFileSync('gh', [
+                'api',
+                `repos/${ownerRepo}/issues/${number}/events`,
+                '-X', 'GET',
+                '-f', 'per_page=100',
+                '-f', `page=${page}`,
+              ], { encoding: 'utf8' });
+              const batch = JSON.parse(out);
+              events.push(...batch);
+              if (batch.length < 100) break;
+              page += 1;
+            }
+            return events;
+          }
+
+          // platform#4605: the target issue can be deleted after closing
+          // (e.g. #4595) — `issues/{number}/events` then 404s, and unlike
+          // the sub-issues/total fetch below this call had no try/catch,
+          // so it crashed the whole job with exit 1 instead of recognizing
+          // there's nothing left to guard. A deleted issue can't be
+          // reopened/commented on either, so this isn't a case the
+          // sub-issues fail-safe's 'revert' path can handle -- skip
+          // outright rather than routing through it.
+          let events;
+          try {
+            events = fetchAllEvents(REPO, ISSUE_NUMBER);
+          } catch (e) {
+            const stderr = (e.stderr || '').toString();
+            if (/HTTP 404/.test(stderr) || /Not Found/.test(stderr)) {
+              console.log(`::warning::${REPO}#${ISSUE_NUMBER} returned 404 on issues/events -- likely deleted after closing. Nothing to verify, skipping guard.`);
+              process.exit(0);
+            }
+            throw e;
+          }
+          const { isBypass, reason: bypassReason } = decideBypass({ events, closedAt: CLOSED_AT, closedByLogin: CLOSED_BY });
+          console.log(`decideBypass(${REPO}#${ISSUE_NUMBER}): isBypass=${isBypass} — ${bypassReason}`);
+
+          if (!isBypass) process.exit(0);
+
+          // Fail safe: if either fetch can't be trusted, decideRemediation()
+          // below still gets a well-formed (if empty/unverifiable) input and
+          // falls through to 'revert' — never silently skips the guard.
+          let subIssues = [];
+          let expectedTotal;
+          try {
+            subIssues = fetchAllSubIssues(REPO, ISSUE_NUMBER);
+            expectedTotal = fetchExpectedTotal(REPO, ISSUE_NUMBER);
+          } catch (e) {
+            console.log(`::warning::Could not verify ${REPO}#${ISSUE_NUMBER}'s sub-issues/total — treating DoD as unverified.`);
+          }
+
+          const { action, reason } = decideRemediation({ isBypass, subIssues, expectedTotal });
+          console.log(`decideRemediation(${REPO}#${ISSUE_NUMBER}): action=${action} — ${reason}`);
+
+          if (action === 'self-heal') {
+            execFileSync('gh', ['issue', 'edit', ISSUE_NUMBER, '--repo', REPO, '--remove-label', 'tracking-parent-hold'], { stdio: 'inherit' });
+
+            const selfHealComment = '🔓 **tracking-parent-hold bypass detected, but left closed — DoD verified met.** ' +
+              bypassReason + ' ' + reason + ' See platform#4252: a direct close that genuinely satisfies the ' +
+              'tracking parent\'s DoD is self-healed (hold removed, issue stays closed) rather than reopened, ' +
+              'since reopening verified-done work would just force the same remediation again.';
+            execFileSync('gh', ['issue', 'comment', ISSUE_NUMBER, '--repo', REPO, '--body', selfHealComment], { stdio: 'inherit' });
+            console.log(`Self-healed ${REPO}#${ISSUE_NUMBER}: removed tracking-parent-hold, left closed.`);
+            process.exit(0);
+          }
+
+          execFileSync('gh', ['issue', 'reopen', ISSUE_NUMBER, '--repo', REPO], { stdio: 'inherit' });
+          execFileSync('gh', ['issue', 'edit', ISSUE_NUMBER, '--repo', REPO, '--add-label', 'tracking-parent-hold'], { stdio: 'inherit' });
+
+          const commentBody = '🔒 **tracking-parent-hold bypass detected and reverted.** ' + bypassReason + ' ' + reason + ' ' +
+            'Reopening and restoring `tracking-parent-hold` automatically — see platform#3253 (this exact ' +
+            'pattern recurred three times before a prompt-only guardrail proved insufficient). This is not a ' +
+            'judgment call on whether the tracking parent\'s definition of done is actually met: if it is, ' +
+            'remove `tracking-parent-hold` and let `tracking-parent-auto-closer.yml` verify and close it; if ' +
+            'closing now is still correct despite that, do not just close it directly again — this guard will ' +
+            'revert the same bypass pattern every time.';
+
+          execFileSync('gh', ['issue', 'comment', ISSUE_NUMBER, '--repo', REPO, '--body', commentBody], { stdio: 'inherit' });
+          console.log(`Reverted bypass close on ${REPO}#${ISSUE_NUMBER}.`);
+          NODE_EOF
+          node /tmp/tracking-parent-hold-guard.js

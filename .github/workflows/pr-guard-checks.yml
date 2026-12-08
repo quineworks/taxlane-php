@@ -146,6 +146,10 @@ jobs:
               - "site/public/ha/index.html"
               - "site/public/yo/index.html"
               - "site/public/ig/index.html"
+            hero_usage_stat_sync_test:
+              - "scripts/hero-usage-stat-sync-run.cjs"
+              - "scripts/test-hero-usage-stat-sync-run.cjs"
+              - ".github/workflows/hero-usage-stat.yml"
             merged_issue_sweep_test:
               - "scripts/merged-issue-sweep.cjs"
               - "scripts/test-merged-issue-sweep.cjs"
@@ -267,6 +271,16 @@ jobs:
           contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
           steps.filter.outputs.locale_landing_drift_check == 'true'
         run: node scripts/locale-landing-drift-check.cjs
+
+      # --- hero-usage-stat-sync-run.cjs (platform#5099).
+      # Platform-only, same reasoning as the drift-check-test steps above. ---
+      - name: Run hero-usage-stat-sync-run.cjs fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.hero_usage_stat_sync_test == 'true'
+        run: node scripts/test-hero-usage-stat-sync-run.cjs
 
       # --- from closing-keyword-check.yml (#522) ---
       - name: Check for a closing keyword or an explicit non-closing marker

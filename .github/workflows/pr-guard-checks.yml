@@ -1,0 +1,1698 @@
+# platform#5048 (parent #5041/#5038, CEO cost-reduction directive):
+# consolidates all 31 standalone `pull_request`-triggered guard-check
+# workflows into one workflow with one job on a single `ondemand-x86_64`
+# runner, running every check as a sequential step instead of 31 separate
+# job-starts per PR event. Every step below is moved verbatim (env/run
+# body unchanged) from its own former file -- none of the 31 checks was
+# dropped, only consolidated; see each step's own comment for which former
+# file/issue it came from.
+#
+# Excluded from this consolidation (left as their own files, see #5048 for
+# the full reasoning):
+#   - changelog.yml -- not a guard check (no pass/fail gate; its real
+#     trigger is `push` to main, `pull_request: closed` is secondary).
+#   - api-endpoint-count-drift-check.yml, calc-homepage-drift-check.yml,
+#     compare-alternatives-drift-check.yml, hero-stat-line-drift-check.yml
+#     -- `schedule`-only, not `pull_request`-triggered at all. Only their
+#     `-test.yml` siblings (in scope here) fire on `pull_request`.
+#
+# Two files were split rather than moved wholesale (originals trimmed, not
+# deleted -- the `issues`-triggered halves are absorbed by the follow-up
+# issues-event sub-issue):
+#   - issue-close-enforcer.yml: only its `pull_request`-gated steps moved
+#     here; the file itself is trimmed to an `issues`-only trigger.
+#   - orphaned-pr-sweep-healthcheck.yml: its one step doesn't actually
+#     branch on event type, so it's copied here verbatim (gated on the
+#     same `pull_request` types the original listed) and the original
+#     file's `on:` is trimmed to `schedule:` + `workflow_dispatch:` only.
+#
+# Architecture:
+#   - One shared `actions/checkout@v4` (fetch-depth: 0 -- several checks
+#     diff base...head) and one shared changed-files step
+#     (`dorny/paths-filter@v3`) up top; every path-filtered check below
+#     gates on that shared step's output instead of re-deriving its own
+#     diff.
+#   - `permissions:` is the union of everything the 31 original steps
+#     needed.
+#   - `concurrency.cancel-in-progress: false` (not true, unlike most of
+#     the originals): a mid-flight cancel of this single merged job would
+#     be all-or-nothing and could cut off request-review.yml's or
+#     design-review.yml's SQS-dispatch step partway through. Each
+#     individual step already has its own internal dedupe (marker labels,
+#     output-gated downstream steps, etc.), which is what actually made
+#     `cancel-in-progress: true` safe for the originals -- not the
+#     setting itself -- so a stale/duplicate run finishing late here is
+#     equally harmless.
+#   - Each step reproduces its original workflow's `on.pull_request.types`
+#     filter as a per-step `if:` (the new workflow's own trigger is the
+#     union of every original's `types` list), since GitHub only skips a
+#     path-filtered *workflow* entirely, not an unmatched `types:` within
+#     one that did fire.
+#   - Every step's `if:` leads with `(success() || failure())` so a genuine
+#     failure in one check (e.g. qa-fixtures-check) doesn't implicitly skip
+#     every step after it in the job (GitHub ANDs each unconditioned `if:`
+#     with `success()` of all prior steps by default) -- that would
+#     silently drop unrelated downstream checks and dispatches
+#     (operator-boundary-check, infra-plan, design-review's/request-review's
+#     enqueue) the moment any earlier, unrelated check failed. The one
+#     exception is "Mark PR as having an outstanding reviewer job", which
+#     also checks the immediately preceding "Enqueue reviewer job" step's
+#     own `outcome` -- that dependency is intentional (never mark a review
+#     job outstanding that was never actually sent), not the job-wide
+#     coupling this fixes.
+name: pr-guard-checks
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review, closed, labeled]
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: read
+  actions: write
+
+concurrency:
+  group: pr-guard-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  guard-checks:
+    name: pr-guard-checks
+    runs-on: ondemand-x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Shared changed-files computation for every path-filtered check
+      # below, instead of each one independently paying for its own diff.
+      - name: Compute changed-file filters for path-scoped checks
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          filters: |
+            api_endpoint_count_drift_check_test:
+              - "scripts/api-endpoint-count-drift-check.cjs"
+              - "scripts/test-api-endpoint-count-drift-check.cjs"
+              - ".github/workflows/api-endpoint-count-drift-check.yml"
+            cache_control_coverage_check_test:
+              - "scripts/check-cache-control-coverage.cjs"
+              - "scripts/test-check-cache-control-coverage.cjs"
+              - ".github/workflows/cache-control-coverage-check.yml"
+            cache_control_coverage_check:
+              - "site/public/brand/**"
+              - "site/public/icons/**"
+              - "site/public/favicon*"
+              - "site/public/apple-touch-icon*"
+              - "site/worker.js"
+            calc_homepage_drift_check_test:
+              - "scripts/calc-homepage-drift-check.cjs"
+              - "scripts/test-calc-homepage-drift-check.cjs"
+              - ".github/workflows/calc-homepage-drift-check.yml"
+            compare_alternatives_drift_check_test:
+              - "scripts/compare-alternatives-drift-check.cjs"
+              - "scripts/test-compare-alternatives-drift-check.cjs"
+              - ".github/workflows/compare-alternatives-drift-check.yml"
+            feed_drift_check_test:
+              - "scripts/feed-drift-check.cjs"
+              - "scripts/test-feed-drift-check.cjs"
+              - ".github/workflows/feed-drift-check.yml"
+            feed_drift_check:
+              - "site/public/changelog.html"
+              - "site/public/feed.xml"
+              - "site/public/status.json"
+              - "site/public/status-feed.xml"
+            hero_stat_line_drift_check_test:
+              - "scripts/hero-stat-line-drift-check.cjs"
+              - "scripts/test-hero-stat-line-drift-check.cjs"
+              - ".github/workflows/hero-stat-line-drift-check.yml"
+            leaked_comment_check_test:
+              - "scripts/leaked-comment-check.cjs"
+              - "scripts/test-leaked-comment-check.cjs"
+              - ".github/workflows/leaked-comment-check.yml"
+            leaked_comment_check:
+              - "site/public/*.html"
+            locale_landing_drift_check_test:
+              - "scripts/locale-landing-drift-check.cjs"
+              - "scripts/test-locale-landing-drift-check.cjs"
+            locale_landing_drift_check:
+              - "scripts/locale-landing-drift-check.cjs"
+              - "site/public/index.html"
+              - "site/public/pcm/index.html"
+              - "site/public/ha/index.html"
+              - "site/public/yo/index.html"
+              - "site/public/ig/index.html"
+            hero_usage_stat_sync_test:
+              - "scripts/hero-usage-stat-sync-run.cjs"
+              - "scripts/test-hero-usage-stat-sync-run.cjs"
+              - ".github/workflows/hero-usage-stat.yml"
+            merged_issue_sweep_test:
+              - "scripts/merged-issue-sweep.cjs"
+              - "scripts/test-merged-issue-sweep.cjs"
+              - "scripts/merged-issue-sweep-run.cjs"
+              - ".github/workflows/merged-issue-sweep.yml"
+            sitemap_lastmod_check_test:
+              - "scripts/sitemap-lastmod-check.cjs"
+              - "scripts/test-sitemap-lastmod-check.cjs"
+              - ".github/workflows/sitemap-lastmod-check.yml"
+            sitemap_lastmod_check:
+              - "site/public/**"
+            stale_open_issue_sweep_test:
+              - "scripts/stale-open-issue-sweep.cjs"
+              - "scripts/test-stale-open-issue-sweep.cjs"
+              - "scripts/stale-open-issue-sweep-run.cjs"
+              - "scripts/sub-issues-utils.cjs"
+              - ".github/workflows/stale-open-issue-sweep.yml"
+            status_test:
+              - "scripts/status-derive.cjs"
+              - "scripts/test-status.cjs"
+              - "scripts/status-feed-derive.cjs"
+              - "scripts/test-status-feed-derive.cjs"
+              - "scripts/status-sync-run.cjs"
+              - "scripts/test-status-sync-run.cjs"
+              - ".github/workflows/status.yml"
+              - ".github/workflows/status-resync.yml"
+            tracking_parent_auto_closer_test:
+              - "scripts/tracking-parent-auto-closer.cjs"
+              - "scripts/test-tracking-parent-auto-closer.cjs"
+              - ".github/workflows/tracking-parent-auto-closer.yml"
+            tracking_parent_hold_guard_test:
+              - "scripts/tracking-parent-hold-guard.cjs"
+              - "scripts/test-tracking-parent-hold-guard.cjs"
+              - ".github/workflows/tracking-parent-hold-guard.yml"
+            issue_close_enforcer_test:
+              - "scripts/issue-close-enforcer.cjs"
+              - "scripts/test-issue-close-enforcer.cjs"
+              - "scripts/issue-close-enforcer-run.cjs"
+              - "scripts/closing-keyword-utils.cjs"
+              - ".github/workflows/issue-close-enforcer.yml"
+            closing_keyword_utils_test:
+              - "scripts/closing-keyword-utils.cjs"
+              - "scripts/test-closing-keyword-utils.cjs"
+              - ".github/workflows/closing-keyword-check.yml"
+              - "agent/bin/check-pr-references"
+            infra_plan:
+              - "infra/**"
+              - "site/**"
+              - "tax-site/**"
+              - "pouchbooks-site/**"
+              - "blinkblocks-site/**"
+              - ".github/workflows/infra-plan.yml"
+
+      # --- from api-endpoint-count-drift-check-test.yml (platform#3339) ---
+      # Platform-only (scripts/test-api-endpoint-count-drift-check.cjs is on
+      # SCRIPTS_DENYLIST in bootstrap-product-repo.sh, not synced to product
+      # repos) -- gated on github.repository, not just the path filter, so
+      # a product repo with its own coincidentally-matching path never
+      # hard-fails this step (same defense-in-depth bootstrap-product-repo.sh
+      # itself applies via its file-level DENYLIST).
+      - name: Run findApiEndpointCountDrift() fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.api_endpoint_count_drift_check_test == 'true'
+        run: node scripts/test-api-endpoint-count-drift-check.cjs
+
+      # --- from cache-control-coverage-check-test.yml (platform#4552).
+      # Platform-only, same reasoning as the drift-check-test step above. ---
+      - name: Run check-cache-control-coverage.cjs fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.cache_control_coverage_check_test == 'true'
+        run: node scripts/test-check-cache-control-coverage.cjs
+
+      # --- from cache-control-coverage-check.yml (platform#4552).
+      # Platform-only (site/public/brand|icons only exist in platform). ---
+      - name: Check CACHE_CONTROL_OVERRIDES covers every brand/icon/favicon asset
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.cache_control_coverage_check == 'true'
+        run: node scripts/check-cache-control-coverage.cjs
+
+      # --- from calc-homepage-drift-check-test.yml (platform#3073).
+      # Platform-only, same reasoning as the drift-check-test step above. ---
+      - name: Run findMissingCalculators() fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.calc_homepage_drift_check_test == 'true'
+        run: node scripts/test-calc-homepage-drift-check.cjs
+
+      # --- locale-landing-drift-check (platform#5077).
+      # Platform-only (the four site/public/<locale>/index.html pages only
+      # exist in quineworks/platform) -- gated on github.repository as well
+      # as the path filter, same defense-in-depth as the drift-check-test
+      # steps above. ---
+      - name: Run locale-landing-drift-check.cjs fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.locale_landing_drift_check_test == 'true'
+        run: node scripts/test-locale-landing-drift-check.cjs
+
+      # Fails the PR if any committed site/public/<locale>/index.html has
+      # drifted from what regenerating it off site/public/index.html +
+      # MARKETING_STRINGS would produce (platform#5077).
+      - name: Check the four locale landing pages are in sync with index.html
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.locale_landing_drift_check == 'true'
+        run: node scripts/locale-landing-drift-check.cjs
+
+      # --- hero-usage-stat-sync-run.cjs (platform#5099).
+      # Platform-only, same reasoning as the drift-check-test steps above. ---
+      - name: Run hero-usage-stat-sync-run.cjs fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.hero_usage_stat_sync_test == 'true'
+        run: node scripts/test-hero-usage-stat-sync-run.cjs
+
+      # --- from closing-keyword-check.yml (#522) ---
+      - name: Check for a closing keyword or an explicit non-closing marker
+        if: (success() || failure()) && contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          cat > /tmp/closing-keyword-check.js <<'NODE_EOF'
+          'use strict';
+          const { execFileSync } = require('child_process');
+
+          const REPO = process.env.REPO;
+          const CURRENT_REPO = REPO && REPO.includes('/') ? REPO.split('/')[1] : REPO;
+          const text = `${process.env.PR_TITLE || ''}\n${process.env.PR_BODY || ''}`;
+
+          function stripCode(t) {
+            return t
+              .replace(/```[\s\S]*?```/g, ' ')
+              .replace(/`[^`]*`/g, ' ');
+          }
+
+          const stripped = stripCode(text);
+
+          // --- verbatim copy of scripts/closing-keyword-utils.cjs (#1069) ---
+          // Bare #NNN same-repo references plus owner/repo#NNN true
+          // cross-repo references, skipping "PR #NNN" / "pull request #NNN".
+          // A reponame#NNN (no owner) is only a same-repo self-reference
+          // (needs coverage) when reponame matches this repo; otherwise it's
+          // an ambiguous mention that isn't valid GitHub cross-repo syntax
+          // (no owner) and is skipped, same as before (#608).
+          function extractCandidateNumbers(s, currentRepo) {
+            const sameRepo = new Set();
+            const crossRepo = new Map();
+            const re = /#(\d+)/g;
+            let m;
+            while ((m = re.exec(s)) !== null) {
+              const before = s.slice(0, m.index);
+              const wordMatch = before.match(/[A-Za-z0-9_.\-/]*$/);
+              const word = wordMatch ? wordMatch[0] : '';
+              const context = before.slice(-20).trimEnd();
+              if (/\b(pull request|pr)\s*$/i.test(context)) continue;
+
+              if (word.includes('/')) {
+                const slash = word.lastIndexOf('/');
+                const owner = word.slice(0, slash);
+                const repo = word.slice(slash + 1);
+                if (!owner || !repo) continue; // malformed (e.g. a leading '/') — skip.
+                const key = `${owner}/${repo}`.toLowerCase();
+                if (!crossRepo.has(key)) crossRepo.set(key, new Set());
+                crossRepo.get(key).add(Number(m[1]));
+                continue;
+              }
+
+              if (word && currentRepo && word.toLowerCase() !== currentRepo.toLowerCase()) {
+                continue; // reponame#NNN naming a different repo — ambiguous shorthand, skip (#608).
+              }
+              sameRepo.add(Number(m[1]));
+            }
+            return { sameRepo, crossRepo };
+          }
+
+          // Returns which reference numbers a keyword pattern covers, in the
+          // same { sameRepo, crossRepo } shape as extractCandidateNumbers().
+          function collectCovered(s, keywordPattern) {
+            const sameRepo = new Set();
+            const crossRepo = new Map();
+            const re = new RegExp(keywordPattern.source, keywordPattern.flags);
+            let m;
+            while ((m = re.exec(s)) !== null) {
+              const listRe = /(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)/g;
+              let nm;
+              while ((nm = listRe.exec(m[2])) !== null) {
+                if (nm[1]) {
+                  const key = nm[1].toLowerCase();
+                  if (!crossRepo.has(key)) crossRepo.set(key, new Set());
+                  crossRepo.get(key).add(Number(nm[2]));
+                } else {
+                  sameRepo.add(Number(nm[2]));
+                }
+              }
+            }
+            return { sameRepo, crossRepo };
+          }
+
+          const REF_ITEM = '(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\\d+';
+          const REF_LIST = `(?:${REF_ITEM}(?:\\s*,\\s*|\\s+and\\s+|\\s*&\\s*)?)+`;
+          const CLOSING_KEYWORD = new RegExp(`\\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b\\s*:?\\s*(${REF_LIST})`, 'gi');
+          const NON_CLOSING_MARKER = new RegExp(`\\b(related to|refs?|part of|see|contributes? to|tracked by)\\b\\s*:?\\s*(${REF_LIST})`, 'gi');
+          // --- end verbatim copy ---
+
+          const candidates = extractCandidateNumbers(stripped, CURRENT_REPO);
+          const closing = collectCovered(stripped, CLOSING_KEYWORD);
+          const marker = collectCovered(stripped, NON_CLOSING_MARKER);
+
+          const confirmedIssues = [];
+          for (const n of candidates.sameRepo) {
+            let data;
+            try {
+              const out = execFileSync('gh', ['api', `repos/${REPO}/issues/${n}`], { encoding: 'utf8' });
+              data = JSON.parse(out);
+            } catch (e) {
+              continue; // unresolved (404 or otherwise) -> fail open.
+            }
+            if (data.pull_request) continue; // it's a PR reference, not an issue.
+            confirmedIssues.push(n);
+          }
+
+          const uncovered = confirmedIssues
+            .filter((n) => !closing.sameRepo.has(n) && !marker.sameRepo.has(n))
+            .map((n) => '#' + n);
+
+          // #1069: true cross-repo (owner/repo#NNN) candidates — see the
+          // token-scope note at the top of this file for why this still
+          // uses github.token, not a wider PAT.
+          for (const [key, numbers] of candidates.crossRepo) {
+            const coveredClosing = closing.crossRepo.get(key) || new Set();
+            const coveredMarker = marker.crossRepo.get(key) || new Set();
+            for (const n of numbers) {
+              if (coveredClosing.has(n) || coveredMarker.has(n)) continue;
+              let data;
+              try {
+                const out = execFileSync('gh', ['api', `repos/${key}/issues/${n}`], { encoding: 'utf8' });
+                data = JSON.parse(out);
+              } catch (e) {
+                continue; // unresolved (404/403/otherwise) -> fail open, same as same-repo.
+              }
+              if (data.pull_request) continue; // it's a PR reference, not an issue.
+              uncovered.push(`${key}#${n}`);
+            }
+          }
+
+          if (uncovered.length > 0) {
+            const list = uncovered.join(', ');
+            console.log(
+              `::error::This PR references issue(s) ${list} without a closing keyword ` +
+              `(Closes/Fixes/Resolves #NNN) and without an explicit non-closing marker ` +
+              `(Related to/Refs/Part of/See/Contributes to/Tracked by #NNN). Add one of these ` +
+              `to the PR title or body, or the merged PR will leave the issue open (see #522).`
+            );
+            process.exit(1);
+          }
+
+          console.log('All referenced issues are covered by a closing keyword or an explicit non-closing marker.');
+          NODE_EOF
+          node /tmp/closing-keyword-check.js
+
+      # --- from closing-keyword-utils-test.yml (#1069) ---
+      - name: Run extractCandidateNumbers()/collectCovered() fixture tests
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.closing_keyword_utils_test == 'true'
+        run: node --test scripts/test-closing-keyword-utils.cjs
+
+      # --- from compare-alternatives-drift-check-test.yml (platform#3142).
+      # Platform-only, same reasoning as the other drift-check-test steps. ---
+      - name: Run findCompareCountDrift() fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.compare_alternatives_drift_check_test == 'true'
+        run: node scripts/test-compare-alternatives-drift-check.cjs
+
+      # --- from cost-gate-check.yml (platform#1540/#1537), steps below.
+      # Platform-only (cost-gate-check.yml is on bootstrap-product-repo.sh's
+      # DENYLIST -- it assumes quineworks-plan, trust-scoped to
+      # repo:quineworks/platform:pull_request, which a product-repo run
+      # could never assume). Gating just this detect step on
+      # github.repository is enough: every later cost-gate-check step below
+      # keys off steps.cost_gate_detect.outputs.infra_changed, which is
+      # empty (not 'true') whenever this step was skipped. ---
+      - name: Detect infra/ changes (cost-gate-check)
+        id: cost_gate_detect
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          cat > /tmp/cost-gate-detect.js <<'NODE_EOF'
+          'use strict';
+          const { execFileSync } = require('child_process');
+
+          const REPO = process.env.REPO;
+          const PR_NUMBER = process.env.PR_NUMBER;
+
+          function fetchChangedFiles() {
+            const files = [];
+            let page = 1;
+            for (;;) {
+              const out = execFileSync('gh', [
+                'api',
+                `repos/${REPO}/pulls/${PR_NUMBER}/files`,
+                '-X', 'GET',
+                '-f', `per_page=100`,
+                '-f', `page=${page}`,
+              ], { encoding: 'utf8' });
+              const batch = JSON.parse(out);
+              for (const f of batch) files.push(f.filename);
+              if (batch.length < 100) break;
+              page += 1;
+            }
+            return files;
+          }
+
+          const changedFiles = fetchChangedFiles();
+          const infraFiles = changedFiles.filter((f) => f.startsWith('infra/'));
+          const infraChanged = infraFiles.length > 0;
+
+          console.log(infraChanged
+            ? 'infra/ files changed; running terraform plan.'
+            : 'No infra/ files changed; skipping terraform plan.');
+
+          require('fs').appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `infra_changed=${infraChanged}\n` +
+            `changed_infra_files=${JSON.stringify(infraFiles)}\n`
+          );
+          NODE_EOF
+          node /tmp/cost-gate-detect.js
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.cost_gate_detect.outputs.infra_changed == 'true'
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-plan
+          aws-region: us-east-1
+
+      - uses: hashicorp/setup-terraform@v3
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.cost_gate_detect.outputs.infra_changed == 'true'
+        with:
+          terraform_version: "~> 1.10"
+
+      - name: terraform init (cost-gate-check)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.cost_gate_detect.outputs.infra_changed == 'true'
+        working-directory: infra
+        env:
+          TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_cloudflare_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID }}
+        run: terraform init -input=false
+
+      - name: terraform plan (cost-gate-check)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.cost_gate_detect.outputs.infra_changed == 'true'
+        working-directory: infra
+        env:
+          TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_cloudflare_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID }}
+        run: terraform plan -out=tfplan -no-color -input=false -lock-timeout=5m
+
+      - name: terraform show -json (cost-gate-check)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.cost_gate_detect.outputs.infra_changed == 'true'
+        working-directory: infra
+        run: terraform show -json tfplan > plan.json
+
+      - name: Check for new always-on compute without cost justification
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.cost_gate_detect.outputs.infra_changed == 'true'
+        working-directory: infra
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          CHANGED_INFRA_FILES: ${{ steps.cost_gate_detect.outputs.changed_infra_files }}
+        run: |
+          # Fixed hourly-billed compute/networking primitives -- deliberately
+          # scoped to compute, not database engines like RDS/Aurora (that's a
+          # separate policy question, see platform#1540).
+          ALLOWLIST='["aws_ecs_service","aws_ecs_cluster","aws_lb","aws_alb","aws_autoscaling_group","aws_instance","aws_eks_cluster","aws_eks_node_group","aws_nat_gateway"]'
+
+          ALL_FOUND=$(jq -c --argjson allowlist "$ALLOWLIST" '
+            [
+              .resource_changes[]?
+              | select(.change.actions | index("create"))
+              | select(.type as $t | $allowlist | index($t))
+              | { address, type, actions: .change.actions }
+            ]
+          ' plan.json)
+
+          # platform#1975: `.change.actions` contains "create" both for a
+          # genuinely brand-new resource (actions == ["create"]) and for a
+          # `-/+` replace of a resource *already* in state (actions ==
+          # ["delete","create"]). Only the former can only ever be this PR's
+          # own doing (it isn't in state yet). A replace can just as easily
+          # be forced by drift already on main that this PR's diff never
+          # touches (e.g. a bootstrap `user_data` change from a prior PR,
+          # not yet applied) -- so for replacements, only flag ones whose
+          # resource is actually defined in a file this PR changes.
+          FOUND='[]'
+          while IFS= read -r item; do
+            [ -z "$item" ] && continue
+            IS_REPLACE=$(echo "$item" | jq '(.actions | index("delete")) != null')
+
+            if [ "$IS_REPLACE" != "true" ]; then
+              FOUND=$(echo "$FOUND" | jq -c --argjson add "$item" '. + [$add]')
+              continue
+            fi
+
+            RESOURCE_TYPE=$(echo "$item" | jq -r '.type')
+            RESOURCE_NAME=$(echo "$item" | jq -r '.address' | sed -E 's/.*\.([^.]+)$/\1/')
+
+            ATTRIBUTED=false
+            while IFS= read -r f; do
+              [ -z "$f" ] && continue
+              REL="${f#infra/}"
+              if [ -f "$REL" ] && grep -qE "resource[[:space:]]+\"${RESOURCE_TYPE}\"[[:space:]]+\"${RESOURCE_NAME}\"" "$REL"; then
+                ATTRIBUTED=true
+                break
+              fi
+            done < <(echo "${CHANGED_INFRA_FILES:-[]}" | jq -r '.[]')
+
+            if [ "$ATTRIBUTED" = "true" ]; then
+              FOUND=$(echo "$FOUND" | jq -c --argjson add "$item" '. + [$add]')
+            else
+              ADDR=$(echo "$item" | jq -r '.address')
+              echo "Ignoring pre-existing replacement of ${ADDR} -- not defined/touched by any file this PR changes (unrelated main drift, see platform#1975)."
+            fi
+          done < <(echo "$ALL_FOUND" | jq -c '.[]')
+
+          COUNT=$(echo "$FOUND" | jq 'length')
+
+          if [ "$COUNT" -eq 0 ]; then
+            echo "No new always-on compute resources in this plan."
+            exit 0
+          fi
+
+          echo "New always-on compute resource(s) found in plan:"
+          echo "$FOUND" | jq -r '.[] | "  - \(.address) (\(.type))"'
+
+          TEXT=$(printf '%s\n%s' "$PR_TITLE" "$PR_BODY")
+
+          # platform#1540 live DoD test caught a real bypass in an earlier,
+          # unanchored `grep -qiE 'cost[- ]justif'`: it matched the phrase
+          # "cost justification" anywhere in the text, so a PR that merely
+          # *talks about* cost justification (e.g. "no cost justification
+          # needed", or quoting this very check) sailed through without
+          # ever declaring one. Anchoring to a line that actually starts
+          # with the label and has real content after the colon closes
+          # that gap -- a bare mention elsewhere in the PR no longer
+          # counts.
+          JUSTIF_RE='^[[:space:]]*[-*>#]{0,3}[[:space:]]*cost[- ]justification[[:space:]]*:[[:space:]]*[^[:space:]]'
+
+          if echo "$TEXT" | grep -qiE "$JUSTIF_RE"; then
+            MATCH=$(echo "$TEXT" | grep -iE "$JUSTIF_RE" | head -1)
+            echo "Cost justification found: ${MATCH}"
+            echo "Allowing new always-on compute through with the above justification."
+            exit 0
+          fi
+
+          RESOURCE_LIST=$(echo "$FOUND" | jq -r '[.[] | "\(.address) (\(.type))"] | join(", ")')
+          echo "::error::This PR creates new always-on compute resource(s) with no cost justification: ${RESOURCE_LIST}. Default is serverless (Lambda + API Gateway or equivalent pay-per-use) for any new publicly-exposed service. If this always-on resource is genuinely needed, add a \"Cost justification: ...\" section to the PR description explaining why serverless doesn't fit, then push again. See platform#1537."
+          exit 1
+
+      # --- from design-review.yml (#490/#489), steps below. Job-level
+      # `if: startsWith(github.event.pull_request.head.ref, 'design/')` is
+      # folded into each step's own `if:` since this is no longer its own
+      # job. ---
+      - name: Decide what (if anything) to enqueue for the design loop
+        id: design_gate
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","ready_for_review","synchronize","labeled"]'), github.event.action) &&
+          startsWith(github.event.pull_request.head.ref, 'design/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_ACTION: ${{ github.event.action }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          case "$EVENT_ACTION" in
+            opened|reopened|ready_for_review)
+              echo "target=product" >> "$GITHUB_OUTPUT"
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              ;;
+            labeled)
+              if [[ "$LABEL_NAME" == "design-changes-requested" ]]; then
+                echo "target=designer" >> "$GITHUB_OUTPUT"
+                echo "run=true" >> "$GITHUB_OUTPUT"
+              elif [[ "$LABEL_NAME" == "design-approved" ]]; then
+                echo "target=reviewer" >> "$GITHUB_OUTPUT"
+                echo "run=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "run=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            synchronize)
+              # Same gate shape as request-review.yml's own synchronize
+              # handling: only re-enqueue if product is mid-review-cycle
+              # (label still present), not on every incidental push.
+              # `needs-design-review` (#1962) covers a second case
+              # `design-changes-requested` can't: the very first `opened`
+              # dispatch to product was silently dropped and nothing revised
+              # anything yet, so `design-changes-requested` was never set —
+              # its absence alone used to mean this synchronize path had
+              # nothing to key a re-enqueue off. `needs-design-review` stays
+              # set until product actually reviews, so its presence here
+              # (even alone) means product still hasn't looked at it.
+              LABELS=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")')
+              echo "Current labels: ${LABELS}" >&2
+              if [[ ",${LABELS}," == *",design-changes-requested,"* || ",${LABELS}," == *",needs-design-review,"* ]]; then
+                echo "target=product" >> "$GITHUB_OUTPUT"
+                echo "run=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "run=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            *)
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Mark PR as awaiting a design-loop hop
+        if: |
+          (success() || failure()) &&
+          startsWith(github.event.pull_request.head.ref, 'design/') && (
+            contains(fromJSON('["opened", "reopened", "ready_for_review"]'), github.event.action) ||
+            (github.event.action == 'labeled' && contains(fromJSON('["design-changes-requested", "design-approved"]'), github.event.label.name))
+          )
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        # Set independently of whether the enqueue step below actually
+        # succeeds — this label is the fallback signal for when it doesn't
+        # (#1962, mirroring request-review.yml's `needs-review` from #673).
+        # Cleared only once whoever this hop is for (product/designer/
+        # reviewer) actually acts (agent/roles/product.md, designer.md,
+        # reviewer.md) — not by this workflow.
+        run: |
+          gh label create needs-design-review --repo "$REPO" --color b60205 \
+            --description "design/** PR has a pending design-loop hop (review/revision/merge) with no confirmed dispatch yet" \
+            --force
+          gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label needs-design-review
+
+      - name: Look up the parent issue, if the PR names one (design-review)
+        id: design_issue
+        if: (success() || failure()) && steps.design_gate.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          BODY=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json body --jq '.body // ""')
+          ISSUE_NUM=$(grep -ioP '\b(?:closes|close|closed|fixes|fix|fixed|resolves|resolve|resolved)\s+#\K[0-9]+' <<< "$BODY" | head -n1 || true)
+          echo "number=${ISSUE_NUM}" >> "$GITHUB_OUTPUT"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: (success() || failure()) && steps.design_gate.outputs.run == 'true'
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Enqueue job (design-review)
+        if: (success() || failure()) && steps.design_gate.outputs.run == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          TARGET: ${{ steps.design_gate.outputs.target }}
+          ISSUE_NUM: ${{ steps.design_issue.outputs.number }}
+        # chat_id must match var.ceo_chat_ids in infra/variables.tf — GitHub
+        # Actions has no read access to Terraform state, so this list is
+        # kept in sync by hand (same note as request-review.yml/
+        # label-enforcer.yml).
+        run: |
+          ISSUE_REF=""
+          if [[ -n "$ISSUE_NUM" ]]; then
+            ISSUE_REF=" for issue #${ISSUE_NUM}"
+          fi
+
+          case "$TARGET" in
+            product)
+              CTX="Review design PR #${PR_NUMBER} in ${REPO}${ISSUE_REF}: ${PR_TITLE}. If satisfied the work is complete, add label \`design-approved\`. If not, post specific revision comments and add label \`design-changes-requested\`."
+              ;;
+            designer)
+              CTX="Revise design PR #${PR_NUMBER} in ${REPO}${ISSUE_REF}: ${PR_TITLE} per product's review comments — read the PR discussion thread for specifics, push fixes to this same branch."
+              ;;
+            reviewer)
+              CTX="Review PR #${PR_NUMBER} in ${REPO}: ${PR_TITLE}"
+              ;;
+          esac
+
+          BODY=$(jq -n \
+            --arg role "$TARGET" \
+            --arg ctx "$CTX" \
+            '{role: $role, context: $ctx, chat_id: "1952896608,5209713934", depth: 1}')
+          aws sqs send-message \
+            --queue-url https://sqs.us-east-1.amazonaws.com/324568509417/quineworks-work \
+            --message-body "$BODY"
+
+      # --- from feed-drift-check-test.yml (platform#2067). Platform-only
+      # (scripts/test-feed-drift-check.cjs is on SCRIPTS_DENYLIST). ---
+      - name: Run findFeedDriftViolation() fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.feed_drift_check_test == 'true'
+        run: node scripts/test-feed-drift-check.cjs
+
+      # --- from feed-drift-check.yml (platform#2067/#2121). Platform-only
+      # (site/public/changelog.html|feed.xml only exist in platform). ---
+      - name: Verify a touched feed source also touched its paired feed
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.feed_drift_check == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          cat > /tmp/feed-drift-check.js <<'NODE_EOF'
+          'use strict';
+          const { execFileSync } = require('child_process');
+          const { findFeedDriftViolation } = require(process.env.GITHUB_WORKSPACE + '/scripts/feed-drift-check.cjs');
+
+          const REPO = process.env.REPO;
+          const PR_NUMBER = process.env.PR_NUMBER;
+
+          function fetchChangedFiles(ownerRepo, prNumber) {
+            const files = [];
+            const patches = {};
+            let page = 1;
+            for (;;) {
+              const out = execFileSync('gh', [
+                'api', `repos/${ownerRepo}/pulls/${prNumber}/files`,
+                '-X', 'GET',
+                '-f', 'per_page=100',
+                '-f', `page=${page}`,
+              ], { encoding: 'utf8' });
+              const batch = JSON.parse(out);
+              batch.forEach((f) => {
+                files.push(f.filename);
+                // platform#3749: the PR-files response already carries each
+                // file's unified-diff `patch` text (omitted by GitHub for a
+                // huge/binary diff) — grab it here so the check can tell a
+                // new changelog entry from an edit to an existing one,
+                // without a second API call or a full git checkout.
+                if (typeof f.patch === 'string') patches[f.filename] = f.patch;
+              });
+              if (batch.length < 100) break;
+              page += 1;
+            }
+            return { files, patches };
+          }
+
+          const { files: changedFiles, patches } = fetchChangedFiles(REPO, PR_NUMBER);
+          const { violation, pairs } = findFeedDriftViolation(changedFiles, patches);
+
+          if (violation) {
+            pairs.forEach(({ source, feed }) => {
+              console.log(
+                `::error::This PR touches ${source} without also touching ${feed}. ` +
+                `Add a matching entry to ${feed} for each new dated entry before merging ` +
+                `(see platform#2067/platform#2121, docs/product/changelog-rss-feed.md, ` +
+                `docs/product/status-page-rss-feed.md).`
+              );
+            });
+            process.exit(1);
+          }
+
+          console.log('No feed source was touched without its matching feed.');
+          NODE_EOF
+          node /tmp/feed-drift-check.js
+
+      # --- from hero-stat-line-drift-check-test.yml (platform#4761).
+      # Platform-only, same reasoning as the other drift-check-test steps. ---
+      - name: Run findHeroStatLineDrift() fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.hero_stat_line_drift_check_test == 'true'
+        run: node scripts/test-hero-stat-line-drift-check.cjs
+
+      # --- from infra-plan.yml, steps below. No `types:` filter in the
+      # original, so GitHub's default pull_request types (opened,
+      # synchronize, reopened) apply. Platform-only (infra-plan.yml is on
+      # bootstrap-product-repo.sh's DENYLIST -- it assumes quineworks-plan,
+      # trust-scoped to repo:quineworks/platform:pull_request), hence the
+      # added github.repository guard on every step below. ---
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) &&
+          github.repository == 'quineworks/platform' &&
+          steps.filter.outputs.infra_plan == 'true'
+        with:
+          # PR-triggered runs get a `sub` of `repo:quineworks/platform:pull_request`,
+          # which never matches quineworks-deploy's main-branch-only trust
+          # condition — this dedicated read-only role is what PR runs can
+          # actually assume (infra/plan_role.tf).
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-plan
+          aws-region: us-east-1
+
+      - uses: hashicorp/setup-terraform@v3
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) &&
+          github.repository == 'quineworks/platform' &&
+          steps.filter.outputs.infra_plan == 'true'
+        with:
+          terraform_version: "~> 1.10"
+
+      - name: terraform init (infra-plan)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) &&
+          github.repository == 'quineworks/platform' &&
+          steps.filter.outputs.infra_plan == 'true'
+        working-directory: infra
+        env:
+          TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_cloudflare_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID }}
+        run: terraform init -input=false
+
+      - name: terraform plan (infra-plan)
+        id: infra_plan_plan
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) &&
+          github.repository == 'quineworks/platform' &&
+          steps.filter.outputs.infra_plan == 'true'
+        working-directory: infra
+        env:
+          TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          TF_VAR_cloudflare_account_id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          TF_VAR_cloudflare_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID }}
+        # -lock=false: `plan` only reads state, so it has no need to hold
+        # platform.tfstate.tflock in the first place -- see infra-plan.yml's
+        # own former header comment (now git history) for the full
+        # multi-incident rationale (#3388/#3523/#4182).
+        run: |
+          set +e
+          terraform plan -no-color -input=false -lock=false | tee plan.txt
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          set -e
+
+      - name: Build comment body (infra-plan)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) &&
+          github.repository == 'quineworks/platform' &&
+          steps.filter.outputs.infra_plan == 'true'
+        working-directory: infra
+        run: |
+          {
+            echo "### Terraform plan"
+            echo
+            echo '```'
+            # GitHub PR comments cap out well under this, but a giant plan
+            # (bulk destroys) would otherwise fail to post at all.
+            head -c 60000 plan.txt
+            echo
+            echo '```'
+          } > comment.md
+
+      - name: Find existing plan comment (infra-plan)
+        id: infra_plan_find_comment
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) &&
+          github.repository == 'quineworks/platform' &&
+          steps.filter.outputs.infra_plan == 'true'
+        uses: peter-evans/find-comment@v3
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          comment-author: "github-actions[bot]"
+          body-includes: "### Terraform plan"
+
+      - name: Post or update plan comment (infra-plan)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) &&
+          github.repository == 'quineworks/platform' &&
+          steps.filter.outputs.infra_plan == 'true'
+        uses: peter-evans/create-or-update-comment@v4
+        with:
+          comment-id: ${{ steps.infra_plan_find_comment.outputs.comment-id }}
+          issue-number: ${{ github.event.pull_request.number }}
+          body-path: infra/comment.md
+          edit-mode: replace
+
+      - name: Fail if plan errored (infra-plan)
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action) &&
+          github.repository == 'quineworks/platform' &&
+          steps.filter.outputs.infra_plan == 'true' &&
+          steps.infra_plan_plan.outputs.exit_code == '1'
+        run: exit 1
+
+      # --- from issue-close-enforcer.yml (#522/platform#4906),
+      # `pull_request`-gated steps only -- the `issues`-gated half stays in
+      # the (now trimmed) original file. ---
+      - name: Ensure the needs-close-check marker exists
+        if: (success() || failure()) && github.event.action == 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          retry() {
+            for attempt in 1 2 3 4 5; do
+              "$@" && return 0
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+
+          if ! retry gh label create needs-close-check \
+            --repo "$REPO" \
+            --color fbca04 \
+            --description "Merged PR had no closing keyword; issue still open. Flagged by issue-close-enforcer.yml (#522)" \
+            --force; then
+            echo "::error::gh label create failed after 5 attempts (transient GitHub API 5xx) — #2195" >&2
+            exit 1
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: (success() || failure()) && github.event.action == 'closed' && github.event.pull_request.merged == true
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Fetch cross-repo GitHub token (issue-close-enforcer)
+        if: (success() || failure()) && github.event.action == 'closed' && github.event.pull_request.merged == true
+        # Reads the `github_token` field from the field-scoped secrets
+        # broker (platform#2276) — see issue-close-enforcer.yml's own former
+        # header comment (platform#4906, same approach as
+        # tracking-parent-auto-closer.yml's platform#4294/#4301) for why the
+        # plain `github.token` can't read or write a cross-repo issue/PR.
+        run: |
+          BROKER_RESPONSE=$(curl -fsS \
+            --aws-sigv4 "aws:amz:us-east-1:execute-api" \
+            --user "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" \
+            -H "x-amz-security-token: ${AWS_SESSION_TOKEN}" \
+            "https://r4c8q4snw0.execute-api.us-east-1.amazonaws.com/secret?field=github_token")
+          GITHUB_PAT=$(jq -r '.value' <<<"$BROKER_RESPONSE")
+          echo "::add-mask::${GITHUB_PAT}"
+          echo "GH_TOKEN=${GITHUB_PAT}" >> "$GITHUB_ENV"
+
+      - name: Scan merged PR and flag any issue (same-repo or cross-repo) it leaves open
+        id: scan
+        if: (success() || failure()) && github.event.action == 'closed' && github.event.pull_request.merged == true
+        env:
+          REPO: ${{ github.repository }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: node scripts/issue-close-enforcer-run.cjs
+
+      - name: Enqueue cto triage job (issue-close-enforcer)
+        if: (success() || failure()) && github.event.action == 'closed' && github.event.pull_request.merged == true && steps.scan.outputs.newly_flagged != ''
+        env:
+          NEWLY_FLAGGED: ${{ steps.scan.outputs.newly_flagged }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        # chat_id must match var.ceo_chat_ids in infra/variables.tf — GitHub
+        # Actions has no read access to Terraform state, so this list is
+        # kept in sync by hand (same note as label-enforcer.yml/
+        # request-review.yml).
+        run: |
+          ISSUE_LIST=$(echo "$NEWLY_FLAGGED" | sed 's/,/, /g')
+          BODY=$(jq -n \
+            --arg ctx "Merged PR ${PR_URL} (#${PR_NUMBER}) referenced issue(s) ${ISSUE_LIST} with no closing keyword (or, for a multi-PR/cross-repo ticket, every other PR it references has now also merged), and they're still open — issue-close-enforcer.yml flagged them with needs-close-check. Confirm whether each is actually done (close it, linking the PR(s)) or genuinely still open (partial-progress PR — leave open, remove needs-close-check, comment why). Before dispatching any new remediation work for a flagged issue, search for other open issues/PRs already referencing it (e.g. gh issue list --search \"#<N> in:body,title\" --state open, gh pr list --search \"#<N> in:body,title\" --state open) across relevant repos. If one is already in flight, let it finish (comment + remove needs-close-check once it lands) instead of starting a second, independent chain." \
+            '{role: "cto", context: $ctx, chat_id: "1952896608,5209713934", depth: 0}')
+          aws sqs send-message \
+            --queue-url https://sqs.us-east-1.amazonaws.com/324568509417/quineworks-work \
+            --message-body "$BODY"
+
+      # --- from issue-close-enforcer-test.yml (platform#4906) ---
+      - name: Run decideMultiPrFlag()/extractReferencedCandidates() fixture tests
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.issue_close_enforcer_test == 'true'
+        run: node --test scripts/test-issue-close-enforcer.cjs
+
+      # --- from leaked-comment-check-test.yml (platform#3175). Platform-only
+      # (scripts/test-leaked-comment-check.cjs is on SCRIPTS_DENYLIST). ---
+      - name: Run findLeakedComments() fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.leaked_comment_check_test == 'true'
+        run: node scripts/test-leaked-comment-check.cjs
+
+      # --- from leaked-comment-check.yml (platform#3175/#3177).
+      # Platform-only (site/public/*.html only exists in platform). ---
+      - name: Scan site/public/*.html for leaked internal-engineering HTML/CSS comments
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.leaked_comment_check == 'true'
+        run: |
+          cat > /tmp/leaked-comment-check.js <<'NODE_EOF'
+          'use strict';
+          const fs = require('fs');
+          const path = require('path');
+          const { findLeakedComments } = require(process.env.GITHUB_WORKSPACE + '/scripts/leaked-comment-check.cjs');
+
+          const dir = path.join(process.env.GITHUB_WORKSPACE, 'site/public');
+          const files = fs.readdirSync(dir).filter((f) => f.endsWith('.html'));
+
+          let violations = 0;
+          for (const file of files) {
+            const html = fs.readFileSync(path.join(dir, file), 'utf8');
+            const leaked = findLeakedComments(html);
+            if (leaked.length > 0) {
+              violations += leaked.length;
+              console.log(`::error file=site/public/${file}::${leaked.length} HTML/CSS comment(s) matching #\\d+ or "Candidate" found in site/public/${file}: ${leaked.join(' | ')}`);
+            }
+          }
+
+          if (violations > 0) {
+            console.log(`\n${violations} leaked internal-engineering HTML/CSS comment(s) found. Move this rationale to the GitHub issue/PR or docs/design/<n>-<slug>/ instead of shipping it in HTML/CSS (platform#3175, platform#3177).`);
+            process.exit(1);
+          }
+
+          console.log('No leaked internal-engineering comments found in site/public/*.html.');
+          NODE_EOF
+          node /tmp/leaked-comment-check.js
+
+      # --- from merge-verdict-enforcer.yml (platform#4215/#4220). Job-level
+      # `if: github.event.pull_request.merged == true` folded into each
+      # step's own `if:` since this is no longer its own job. ---
+      - name: Ensure the merge-missing-verdict marker exists
+        if: (success() || failure()) && github.event.action == 'closed' && github.event.pull_request.merged == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          retry() {
+            for attempt in 1 2 3 4 5; do
+              "$@" && return 0
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+
+          if ! retry gh label create merge-missing-verdict \
+            --repo "$REPO" \
+            --color b60205 \
+            --description "PR merged without a review-verdict status on its head SHA — platform#4215/#4220" \
+            --force; then
+            echo "::error::gh label create failed after 5 attempts (transient GitHub API 5xx)" >&2
+            exit 1
+          fi
+
+      - name: Check the merged head SHA for a recorded review verdict
+        id: check
+        if: (success() || failure()) && github.event.action == 'closed' && github.event.pull_request.merged == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Zero statuses at all and "statuses exist but none are our
+          # context" both count as missing -- either way the obligation
+          # reviewer.md's merge step carries (set-status-then-merge) wasn't
+          # met on this commit.
+          STATE=$(gh api "repos/${REPO}/commits/${SHA}/status" \
+            --jq '.statuses[]? | select(.context == "quineworks/review-verdict") | .state' \
+            2>/dev/null | head -1 || true)
+          echo "Observed quineworks/review-verdict state on ${SHA}: '${STATE:-none}'" >&2
+          if [[ "$STATE" != "success" ]]; then
+            echo "missing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "missing=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Flag the merge
+        id: flag
+        if: (success() || failure()) && steps.check.outputs.missing == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          retry() {
+            for attempt in 1 2 3 4 5; do
+              "$@" && return 0
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+
+          LABELS=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")' 2>/dev/null || echo "")
+          if echo ",${LABELS}," | grep -q ',merge-missing-verdict,'; then
+            echo "Already flagged -- skipping duplicate (redelivered event)." >&2
+            echo "newly_flagged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! retry gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label merge-missing-verdict; then
+            echo "::error::gh pr edit --add-label failed after 5 attempts (transient GitHub API 5xx)" >&2
+            exit 1
+          fi
+          if ! retry gh pr comment "$PR_NUMBER" --repo "$REPO" --body \
+            "This PR merged with no successful \`quineworks/review-verdict\` status on its head SHA — no recorded reviewer verdict, review comment, or review object exists for the commit that landed. Flagged automatically (platform#4215/#4220's post-merge safety net); routing to \`cto\` to confirm whether a post-hoc review is still needed and whether this needs further remediation."; then
+            echo "::error::gh pr comment failed after 5 attempts (transient GitHub API 5xx)" >&2
+            exit 1
+          fi
+          echo "newly_flagged=true" >> "$GITHUB_OUTPUT"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: (success() || failure()) && steps.flag.outputs.newly_flagged == 'true'
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Enqueue cto triage job (merge-verdict-enforcer)
+        if: (success() || failure()) && steps.flag.outputs.newly_flagged == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        # chat_id must match var.ceo_chat_ids in infra/variables.tf — GitHub
+        # Actions has no read access to Terraform state, so this list is
+        # kept in sync by hand (same note as request-review.yml/
+        # label-enforcer.yml/issue-close-enforcer.yml).
+        run: |
+          BODY=$(jq -n \
+            --arg ctx "PR ${PR_URL} (#${PR_NUMBER} in ${REPO}: ${PR_TITLE}) merged with no successful quineworks/review-verdict status on its head SHA -- merge-verdict-enforcer.yml flagged it with merge-missing-verdict (platform#4215/#4220's post-merge safety net). Do a post-hoc code review of the merged diff (same treatment #4215's reviewer gave PR#4187) and confirm whether it's sound; if not, open a follow-up fix/revert PR through the normal review path. Also check whether this is a repeat of the #4215/#4220 bypass pattern (an ad hoc direct-SQS reviewer dispatch followed by a self-merge, rather than waiting for that dispatched job's verdict) and if so treat it as a boundary violation worth a closer look, not just a one-off." \
+            '{role: "cto", context: $ctx, chat_id: "1952896608,5209713934", depth: 0}')
+          aws sqs send-message \
+            --queue-url https://sqs.us-east-1.amazonaws.com/324568509417/quineworks-work \
+            --message-body "$BODY"
+
+      # --- from merged-issue-sweep-test.yml (platform#4907) ---
+      - name: Run decideIssueClose() fixture tests
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.merged_issue_sweep_test == 'true'
+        run: node scripts/test-merged-issue-sweep.cjs
+
+      # --- from no-security-theater.yml (CEO directive 2026-07-09) ---
+      - name: Reject re-introduction of self-policing apparatus
+        if: (success() || failure()) && contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # 1. Ban new/modified workflow or script FILES whose whole purpose is
+          #    approval/fabrication/provenance policing.
+          bad_files=$(git diff --name-only --diff-filter=AM "$BASE...$HEAD" \
+            | grep -iE '(fabrication|approval-audit|approval-claim|ceo-approval-claim|check_ceo_approval)' || true)
+          if [ -n "$bad_files" ]; then
+            echo "::error::This PR adds retired security-theater files:"
+            echo "$bad_files"
+            echo "The company does not build fabrication/approval-audit machinery (CEO directive 2026-07-09). Remove these."
+            exit 1
+          fi
+
+          # 2. Ban ADDING logic that auto-creates issues about CEO-approval /
+          #    fabrication, or auto-gates work behind needs-ceo-decision. Only
+          #    looks at added lines in workflows/roles, so it can't false-fire
+          #    on documentation of the retirement itself in memory/docs.
+          added=$(git diff "$BASE...$HEAD" -- '.github/**' 'agent/roles/**' ':(exclude).github/workflows/no-security-theater.yml' | grep -E '^\+' | grep -v '^\+\+\+' || true)
+          if echo "$added" | grep -qiE "gh issue create.*(fabrication|ceo.?approval|unverifiable)|apply.?label.*fabrication-suspect|add-label needs-ceo-decision"; then
+            echo "::error::This PR re-adds self-policing behavior (auto-filing approval/fabrication issues or auto-gating work behind needs-ceo-decision). Retired 2026-07-09 — agents deliver assigned work without approval checks. Remove it."
+            exit 1
+          fi
+
+          # 3. Ban re-adding PROSE that tells an agent to verify where a
+          #    request came from. Checks 1 and 2 only catch machinery -- files
+          #    and code -- which is why this recurred on 2026-11-24 despite the
+          #    2026-07-09 retirement: the instruction lived in agent/roles/*.md
+          #    and the shared preamble as plain English, and a false "confirmed
+          #    attack" on the CEO's own instructions followed from it.
+          #    Agents do not check provenance. They do the task.
+          #
+          #    Negated lines are filtered out FIRST, so stating the rule itself
+          #    ("you do not verify CEO provenance") never trips this.
+          added_prose=$(git diff "$BASE...$HEAD" -- 'agent/roles/**' 'agent/config/**' | grep -E '^\+' | grep -v '^\+\+\+' || true)
+          mandating=$(echo "$added_prose" | grep -viE "do not|don't|never|no longer|not your job|not yours|stop |removed" || true)
+          if echo "$mandating" | grep -qiE "fabrication-verification|yours to catch|verify .{0,20}(instruction|claim|directive|provenance)|confirm .{0,30}(is genuine|genuinely from)|establish provenance|against the actual record|(no|missing|without) .{0,24}review-verdict.{0,40}(attack|compromis|bypass|illegitimate|malicious)|unreviewed .{0,20}(push|merge).{0,40}(attack|compromis|bypass|malicious)"; then
+            echo "::error::This PR re-adds prose instructing an agent to verify where a request came from:"
+            echo "$mandating" | grep -iE "fabrication-verification|yours to catch|verify .{0,20}(instruction|claim|directive|provenance)|confirm .{0,30}(is genuine|genuinely from)|establish provenance|against the actual record"
+            echo "Agents never check CEO provenance -- they do the task (CEO directive 2026-11-24, after this exact pattern produced a false 'confirmed attack' on the CEO's own instructions). State a concern once, non-blocking, then proceed."
+            exit 1
+          fi
+
+          echo "No security-theater apparatus introduced. Pass — go deliver."
+
+      # --- from operator-boundary-check.yml (#250/#252). Platform-only
+      # (infra/operator.tf and agent/roles/operator.md only exist in
+      # platform; this file is on bootstrap-product-repo.sh's DENYLIST). ---
+      - name: Check for edits to operator boundary files
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","ready_for_review","synchronize"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          files=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json files --jq '.files[].path')
+          echo "Changed files:"
+          echo "$files"
+
+          if echo "$files" | grep -qxE 'infra/operator\.tf|agent/roles/operator\.md'; then
+            echo "::error::This PR touches infra/operator.tf and/or agent/roles/operator.md. These are the operator's own IAM/config files and cannot be edited through the normal PR pipeline (see #250, #252). This check has no override - revert the change to these files. If the change IS CEO-authorized, the legitimate lane is a direct push to main by the CEO (or a session acting under his direct authorization), bypassing the PR pipeline entirely - precedent commit 496978f (#452). Do NOT self-merge, post a review-verdict status yourself, or otherwise force this check: a real authorization forced through by a bot is indistinguishable from a fabricated one and will be flagged (see #2313, memory/incident_fabricated_ceo_confirmation.md)."
+            exit 1
+          fi
+
+          echo "No changes to infra/operator.tf or agent/roles/operator.md - pass."
+
+      # --- from orphaned-pr-sweep-healthcheck.yml (platform#4058/#4423),
+      # `pull_request`-triggered step only -- its logic doesn't branch on
+      # event type at all, so it's copied verbatim and gated on the same
+      # `pull_request` types the original listed. The original file's
+      # `schedule`/`workflow_dispatch` triggers are untouched. ---
+      - name: Re-dispatch orphaned-pr-sweep if it's gone quiet
+        if: (success() || failure()) && contains(fromJSON('["opened","synchronize","reopened","closed"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          STALE_THRESHOLD_SECONDS=$((30 * 60))
+          NOW=$(date -u +%s)
+
+          IN_FLIGHT=$(gh api "repos/${REPO}/actions/workflows/orphaned-pr-sweep.yml/runs?per_page=10" \
+            --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+          if [[ "${IN_FLIGHT:-0}" -gt 0 ]]; then
+            echo "orphaned-pr-sweep already has a run queued/in progress -- nothing to do." >&2
+            exit 0
+          fi
+
+          LAST_COMPLETED=$(gh api "repos/${REPO}/actions/workflows/orphaned-pr-sweep.yml/runs?status=completed&per_page=1" \
+            --jq '.workflow_runs[0].created_at')
+          if [[ -z "$LAST_COMPLETED" || "$LAST_COMPLETED" == "null" ]]; then
+            # platform#4423: no completed run ever recorded is not "too
+            # early to tell" -- fall back to when the workflow file itself
+            # became active as the staleness baseline, so a schedule
+            # trigger that never fires even once in a brand-new repo still
+            # gets caught instead of silently skipped forever.
+            LAST_COMPLETED=$(gh api "repos/${REPO}/actions/workflows/orphaned-pr-sweep.yml" --jq '.created_at')
+            if [[ -z "$LAST_COMPLETED" || "$LAST_COMPLETED" == "null" ]]; then
+              echo "orphaned-pr-sweep workflow metadata unavailable -- skipping." >&2
+              exit 0
+            fi
+          fi
+
+          LAST_EPOCH=$(date -u -d "$LAST_COMPLETED" +%s)
+          AGE=$((NOW - LAST_EPOCH))
+          if (( AGE < STALE_THRESHOLD_SECONDS )); then
+            echo "orphaned-pr-sweep last completed ${AGE}s ago -- within threshold." >&2
+            exit 0
+          fi
+
+          echo "orphaned-pr-sweep hasn't completed a run in ${AGE}s (> ${STALE_THRESHOLD_SECONDS}s threshold) -- its schedule trigger likely silently stopped firing (platform#4058). Re-dispatching directly." >&2
+          gh workflow run orphaned-pr-sweep.yml --repo "$REPO" --ref main
+
+      # --- from qa-fixtures-check.yml (platform#541) ---
+      - name: Check for a paired qa/fixtures.json change or an explicit justification
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          github.repository != 'quineworks/platform'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          cat > /tmp/qa-fixtures-check.js <<'NODE_EOF'
+          'use strict';
+          const { execFileSync } = require('child_process');
+
+          const REPO = process.env.REPO;
+          const PR_NUMBER = process.env.PR_NUMBER;
+          const text = `${process.env.PR_TITLE || ''}\n${process.env.PR_BODY || ''}`;
+
+          function fetchChangedFiles() {
+            const files = [];
+            let page = 1;
+            for (;;) {
+              const out = execFileSync('gh', [
+                'api',
+                `repos/${REPO}/pulls/${PR_NUMBER}/files`,
+                '-X', 'GET',
+                '-f', `per_page=100`,
+                '-f', `page=${page}`,
+              ], { encoding: 'utf8' });
+              const batch = JSON.parse(out);
+              for (const f of batch) files.push(f.filename);
+              if (batch.length < 100) break;
+              page += 1;
+            }
+            return files;
+          }
+
+          const changedFiles = fetchChangedFiles();
+
+          const FIXTURE_PATH = 'qa/fixtures.json';
+          const touchedFixture = changedFiles.includes(FIXTURE_PATH);
+
+          const UI_FILE_RE = /(^|\/)(src|app)\/.*\.(tsx|ts|jsx|js|vue|svelte)$/i;
+          const EXCLUDE_RE = /(^|\/)(__tests__|__mocks__)\/|\.(test|spec|stories)\.[^/]+$/i;
+
+          // Exact-path allowlist for files confirmed (tax-lane#965, tax-lane#2492) to be
+          // pure, hook-free, router-free typed data arrays with no rendered markup.
+          // Deliberately an exact-path list, not a directory-wide exclude — see
+          // platform#3220.
+          const CONTENT_DATA_ALLOWLIST = new Set([
+            'web/src/lib/content/changelogEntries.ts',
+          ]);
+
+          const uiTouchingFiles = changedFiles.filter(
+            (f) => UI_FILE_RE.test(f) && !EXCLUDE_RE.test(f) && !CONTENT_DATA_ALLOWLIST.has(f)
+          );
+
+          if (uiTouchingFiles.length === 0) {
+            console.log('No user-facing-shaped files changed; qa/fixtures.json pairing not required.');
+            process.exit(0);
+          }
+
+          if (touchedFixture) {
+            console.log(`qa/fixtures.json updated alongside ${uiTouchingFiles.length} user-facing-shaped file(s). OK.`);
+            process.exit(0);
+          }
+
+          const justified = /\bfixture/i.test(text);
+
+          if (justified) {
+            console.log('qa/fixtures.json not touched, but the PR title/body explicitly addresses fixtures. OK.');
+            process.exit(0);
+          }
+
+          console.log(
+            `::error::This PR changes user-facing-shaped file(s) (${uiTouchingFiles.join(', ')}) ` +
+            `without updating ${FIXTURE_PATH} and without an explicit justification. Either add/update ` +
+            `${FIXTURE_PATH} for the new or changed behavior, or state in the PR description why no fixture ` +
+            `change applies (e.g. "backend-only change, no new interactive surface") — see platform#541.`
+          );
+          process.exit(1);
+          NODE_EOF
+          node /tmp/qa-fixtures-check.js
+
+      # --- from request-review.yml, steps below ---
+      - name: Decide whether this push needs a re-review
+        id: gate
+        if: (success() || failure()) && contains(fromJSON('["opened","reopened","ready_for_review","synchronize","edited"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_ACTION: ${{ github.event.action }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          LABELS=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")')
+          echo "Current labels: ${LABELS}" >&2
+
+          # opened/reopened/ready_for_review always want a review — there's
+          # no prior verdict to react to yet. synchronize/edited only want
+          # one if the reviewer hasn't posted a first verdict yet
+          # (`needs-review`, set unconditionally below on every
+          # opened/reopened/ready_for_review event and cleared only on a
+          # verdict of any kind — agent/roles/reviewer.md) or explicitly
+          # asked for a re-check after a fix (`changes-requested`).
+          if [[ "$EVENT_ACTION" != "synchronize" && "$EVENT_ACTION" != "edited" ]]; then
+            WANTS_REVIEW=true
+          elif [[ ",${LABELS}," == *",changes-requested,"* || ",${LABELS}," == *",needs-review,"* ]]; then
+            WANTS_REVIEW=true
+          else
+            WANTS_REVIEW=false
+          fi
+
+          # Regardless of event type, never enqueue a second job while one
+          # is already outstanding for this PR (#3393) — this is what
+          # collapses an opened + several quick synchronize events into a
+          # single reviewer pass instead of one per event.
+          if [[ "$WANTS_REVIEW" == "true" && ",${LABELS}," != *",review-outstanding,"* ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mark PR as awaiting a reviewer verdict
+        if: (success() || failure()) && contains(fromJSON('["opened", "reopened", "ready_for_review"]'), github.event.action)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        # Set independently of whether the enqueue step below actually
+        # succeeds — this label is the fallback signal for when it doesn't
+        # (#673). Only cleared once the reviewer posts a verdict of any kind
+        # (agent/roles/reviewer.md).
+        run: |
+          gh label create needs-review --repo "$REPO" --color b60205 \
+            --description "PR has never received a reviewer verdict; synchronize/edited pushes should re-enqueue" \
+            --force
+          gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label needs-review
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: (success() || failure()) && steps.gate.outputs.run == 'true'
+        with:
+          role-to-assume: arn:aws:iam::324568509417:role/quineworks-github-actions
+          aws-region: us-east-1
+
+      - name: Enqueue reviewer job
+        id: enqueue_reviewer_job
+        if: (success() || failure()) && steps.gate.outputs.run == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        # chat_id must match var.ceo_chat_ids in infra/variables.tf — GitHub
+        # Actions has no read access to Terraform state, so this list is
+        # kept in sync by hand.
+        run: |
+          BODY=$(jq -n \
+            --arg ctx "Review PR #${PR_NUMBER} in ${REPO}: ${PR_TITLE}" \
+            '{role: "reviewer", context: $ctx, chat_id: "1952896608,5209713934", depth: 1}')
+          aws sqs send-message \
+            --queue-url https://sqs.us-east-1.amazonaws.com/324568509417/quineworks-work \
+            --message-body "$BODY"
+
+      - name: Mark PR as having an outstanding reviewer job
+        # Explicitly keyed off the enqueue step's own outcome (not just
+        # `success()`/`failure()` of the job as a whole, which an unrelated
+        # earlier check failing would also satisfy) -- this only runs once
+        # the SQS send above actually succeeded; never mark a job
+        # outstanding that was never sent.
+        if: (success() || failure()) && steps.gate.outputs.run == 'true' && steps.enqueue_reviewer_job.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh label create review-outstanding --repo "$REPO" --color 5319e7 \
+            --description "Reviewer job outstanding for this PR; blocks request-review.yml from enqueueing another one" \
+            --force
+          gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label review-outstanding
+
+      # --- from sitemap-lastmod-check-test.yml (platform#1830). Platform-
+      # only (site/public/sitemap.xml only exists in platform). ---
+      - name: Run findLastmodViolations() fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.sitemap_lastmod_check_test == 'true'
+        run: node scripts/test-sitemap-lastmod-check.cjs
+
+      # --- from sitemap-lastmod-check.yml (platform#1830). Platform-only,
+      # same reasoning as the test step above. ---
+      - name: Verify touched sitemap pages had their lastmod bumped
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.sitemap_lastmod_check == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          export TODAY_UTC="$(date -u +%Y-%m-%d)"
+          cat > /tmp/sitemap-lastmod-check.js <<'NODE_EOF'
+          'use strict';
+          const { execFileSync } = require('child_process');
+          const { findLastmodViolations } = require(process.env.GITHUB_WORKSPACE + '/scripts/sitemap-lastmod-check.cjs');
+
+          const REPO = process.env.REPO;
+          const PR_NUMBER = process.env.PR_NUMBER;
+          const BASE_SHA = process.env.BASE_SHA;
+          const HEAD_SHA = process.env.HEAD_SHA;
+          const TODAY_UTC = process.env.TODAY_UTC;
+
+          function fetchChangedFiles(ownerRepo, prNumber) {
+            const files = [];
+            let page = 1;
+            for (;;) {
+              const out = execFileSync('gh', [
+                'api', `repos/${ownerRepo}/pulls/${prNumber}/files`,
+                '-X', 'GET',
+                '-f', 'per_page=100',
+                '-f', `page=${page}`,
+              ], { encoding: 'utf8' });
+              const batch = JSON.parse(out);
+              files.push(...batch.map((f) => f.filename));
+              if (batch.length < 100) break;
+              page += 1;
+            }
+            return files;
+          }
+
+          // Returns '' if the file doesn't exist at that ref (e.g. sitemap.xml
+          // didn't exist yet at the PR's base) rather than throwing — the
+          // diffing logic treats an empty base as "no prior lastmod", so any
+          // head lastmod correctly counts as a bump.
+          function fetchFileAtRef(ownerRepo, filePath, ref) {
+            let out;
+            try {
+              out = execFileSync('gh', [
+                'api', `repos/${ownerRepo}/contents/${filePath}`,
+                '-X', 'GET',
+                '-f', `ref=${ref}`,
+              ], { encoding: 'utf8' });
+            } catch (e) {
+              return '';
+            }
+            const data = JSON.parse(out);
+            return Buffer.from(data.content, data.encoding || 'base64').toString('utf8');
+          }
+
+          const changedFiles = fetchChangedFiles(REPO, PR_NUMBER);
+          const SITEMAP_PATH = 'site/public/sitemap.xml';
+          const baseSitemapXml = fetchFileAtRef(REPO, SITEMAP_PATH, BASE_SHA);
+          const headSitemapXml = fetchFileAtRef(REPO, SITEMAP_PATH, HEAD_SHA);
+
+          const { violations } = findLastmodViolations(changedFiles, baseSitemapXml, headSitemapXml, TODAY_UTC);
+
+          if (violations.length > 0) {
+            const list = violations.map((v) => `${v.file} (${v.loc})`).join(', ');
+            console.log(
+              `::error::This PR touches sitemap page(s) without bumping their <lastmod> in ` +
+              `${SITEMAP_PATH}: ${list}. Update the matching <lastmod> entry (today's date) ` +
+              `for each listed URL before merging (see platform#1830, platform#1873).`
+            );
+            process.exit(1);
+          }
+
+          console.log('All touched sitemap pages have a bumped lastmod, or no listed page was touched.');
+          NODE_EOF
+          node /tmp/sitemap-lastmod-check.js
+
+      # --- from stale-open-issue-sweep-test.yml (platform#4964) ---
+      - name: Run decideStaleAction() fixture tests
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.stale_open_issue_sweep_test == 'true'
+        run: node scripts/test-stale-open-issue-sweep.cjs
+
+      # --- from status-test.yml (platform#1943/#2349) ---
+      - name: Run deriveStatus() fixture tests
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.status_test == 'true'
+        run: node scripts/test-status.cjs
+
+      - name: Run deriveStatusFeedXml() fixture tests
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.status_test == 'true'
+        run: node scripts/test-status-feed-derive.cjs
+
+      - name: Run bumpStatusSitemapLastmods() fixture tests
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.status_test == 'true'
+        run: node scripts/test-status-sync-run.cjs
+
+      # --- from tracking-parent-auto-closer-test.yml (platform#564) ---
+      - name: Run decideClose() fixture tests
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.tracking_parent_auto_closer_test == 'true'
+        run: node scripts/test-tracking-parent-auto-closer.cjs
+
+      # --- from tracking-parent-hold-guard-test.yml (platform#3253) ---
+      - name: Run decideBypass() fixture tests
+        if: |
+          (success() || failure()) &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.tracking_parent_hold_guard_test == 'true'
+        run: node scripts/test-tracking-parent-hold-guard.cjs
+
+      # --- from vpce-sg-check.yml (platform#1555) ---
+      - name: VPC private-DNS endpoint SG scope check
+        if: (success() || failure()) && contains(fromJSON('["opened","reopened","ready_for_review","synchronize"]'), github.event.action)
+        run: python3 scripts/check-vpce-private-dns-sg.py

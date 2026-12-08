@@ -5,6 +5,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/), and this
 project adheres to [Semantic Versioning](https://semver.org/) pre-1.0
 caveats (a `0.y.z` bump may include breaking changes per SemVer §4).
 
+## [0.1.73] - 2026-12-08
+
+- (no user-facing changes)
+
 ## [0.1.72] - 2026-12-08
 
 - (no user-facing changes)

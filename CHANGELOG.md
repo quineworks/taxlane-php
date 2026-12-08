@@ -5,6 +5,10 @@ format follows [Keep a Changelog](https://keepachangelog.com/), and this
 project adheres to [Semantic Versioning](https://semver.org/) pre-1.0
 caveats (a `0.y.z` bump may include breaking changes per SemVer §4).
 
+## [0.1.27] - 2026-12-08
+
+- sdk-php: ship a root CHANGELOG.md (#3731)
+
 ## [0.1.26] - 2026-12-07
 
 - Expose the API's request ID for support correlation.

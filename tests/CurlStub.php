@@ -58,6 +58,15 @@ final class CurlStub
     /** @var array<string, callable> keyed by handle id */
     private static array $headerFunctions = [];
 
+    /**
+     * @var array<string, callable(array<string, mixed>): array<string, mixed>>
+     *     keyed by handle id -- a respondComputed() entry assigned to this
+     *     handle at newHandle() time, not yet resolved into
+     *     $handleResults because the POST body isn't known until
+     *     curl_setopt_array() runs (see resolveComputedResult()).
+     */
+    private static array $pendingCompute = [];
+
     // curl_multi_* state -- keyed by multi-handle id. A real curl_multi
     // overlaps handles' network I/O; this stub has no actual I/O to
     // overlap, so curl_multi_exec() below completes every handle it's
@@ -106,6 +115,27 @@ final class CurlStub
         self::$responseQueue[] = ['error' => $error];
     }
 
+    /**
+     * Queues a response whose `data` body is computed from the decoded
+     * POST body itself, rather than a fixed canned response -- lets a
+     * test model a simple, deterministic tax function so
+     * TaxLane::solveGrossFromNetPaye()'s bisection (which makes several
+     * real calculatePaye() calls, each with a different trial gross) sees
+     * a consistent, input-dependent answer at every step, the way the
+     * real API would. Composes with the "last entry repeats" convention
+     * above: queuing exactly one of these (the normal case) means every
+     * subsequent handle gets freshly recomputed from its own request
+     * body, never a stale canned one. Always a 200 with the standard
+     * rate-limit headers -- there's no need for a computed non-200/error
+     * response in any test that uses this.
+     *
+     * @param callable(array<string, mixed>): array<string, mixed> $dataFromRequestBody
+     */
+    public static function respondComputed(callable $dataFromRequestBody): void
+    {
+        self::$responseQueue[] = ['compute' => $dataFromRequestBody];
+    }
+
     /** @return array{url: string, body: string}|null */
     public static function request(): ?array
     {
@@ -152,6 +182,7 @@ final class CurlStub
         self::$handleCounter = 0;
         self::$handleResults = [];
         self::$headerFunctions = [];
+        self::$pendingCompute = [];
         self::$multiHandles = [];
         self::$multiHandleCounter = 0;
         self::$activeHandleCounts = [];
@@ -206,8 +237,43 @@ final class CurlStub
     {
         self::$handleCounter++;
         $handle = 'taxlane-stub-handle-' . self::$handleCounter;
-        self::$handleResults[$handle] = self::nextResult();
+        $next = self::nextResult();
+        if (is_array($next) && isset($next['compute'])) {
+            self::$pendingCompute[$handle] = $next['compute'];
+        } else {
+            self::$handleResults[$handle] = $next;
+        }
         return $handle;
+    }
+
+    /**
+     * @internal used by the curl_setopt_array() stub -- resolves $handle's
+     *     respondComputed() callable (if any) now that its real POST body
+     *     is known, so resultFor() has something to return by curl_exec()
+     *     time. A no-op for a handle that didn't queue a computed response.
+     */
+    public static function resolveComputedResult(string $handle, string $jsonBody): void
+    {
+        if (!isset(self::$pendingCompute[$handle])) {
+            return;
+        }
+
+        $fn = self::$pendingCompute[$handle];
+        unset(self::$pendingCompute[$handle]);
+
+        /** @var mixed $decoded */
+        $decoded = json_decode($jsonBody, true);
+        $body = $fn(is_array($decoded) ? $decoded : []);
+
+        self::$handleResults[$handle] = [
+            'status' => 200,
+            'body' => (string) json_encode($body),
+            'headers' => [
+                'X-RateLimit-Limit' => '50',
+                'X-RateLimit-Remaining' => '49',
+                'X-RateLimit-Reset' => '1757750400',
+            ],
+        ];
     }
 
     /** @internal used by the curl_* stub functions below */
@@ -348,7 +414,9 @@ function curl_setopt_array($ch, array $options): bool
     CurlStub::recordOptions($options);
     $request = CurlStub::request();
     if ($request !== null && array_key_exists(\CURLOPT_POSTFIELDS, $options)) {
-        CurlStub::recordRequest($request['url'], (string) $options[\CURLOPT_POSTFIELDS]);
+        $postFields = (string) $options[\CURLOPT_POSTFIELDS];
+        CurlStub::recordRequest($request['url'], $postFields);
+        CurlStub::resolveComputedResult($ch, $postFields);
     }
     if (array_key_exists(\CURLOPT_HEADERFUNCTION, $options)) {
         CurlStub::setHeaderFunction($ch, $options[\CURLOPT_HEADERFUNCTION]);

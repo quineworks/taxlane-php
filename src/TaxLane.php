@@ -131,6 +131,163 @@ final class TaxLane
     }
 
     /**
+     * Finds the `grossAnnualIncome` that nets exactly `$input['targetAnnualNet']`
+     * after PAYE, by bisecting against self::calculatePaye() itself -- never a
+     * second, hand-derived inverse formula, so this can never disagree with
+     * the forward calculation (same reasoning web/src/lib/tax/paye.ts's
+     * solveGrossFromNet() already documents for itself, which this ports --
+     * docs/product/php-sdk-net-to-gross-paye-solver.md in the taxlane-php
+     * mirror, taxlane-php#64).
+     *
+     * `secondaryAnnualIncome`, if present, is held fixed and added on top of
+     * the solved primary gross at every trial evaluation -- calculatePaye()
+     * itself already combines `grossAnnualIncome + secondaryAnnualIncome` for
+     * its tax calculation, so passing it through unchanged on every trial
+     * gets this right for free, matching web/src/lib/tax/paye.ts's own
+     * `ReliefInputs` treatment.
+     *
+     * Every evaluation inside the bisection is a real self::calculatePaye()
+     * call (reusing post()/attempt() unchanged, including their existing
+     * 429/5xx/connection retry budgets) -- typically a few dozen round-trips
+     * per call, so don't call this in a loop over many employees at once;
+     * see README.md's "Rate limits" section.
+     *
+     * `targetAnnualNet` is marked optional (`?:`) in the shape below, even
+     * though it's documented and enforced as required above, so PHPStan
+     * doesn't treat the runtime presence/type check right below as
+     * always-true dead code -- an actual caller is untyped PHP, not bound
+     * by this docblock.
+     *
+     * @param array{targetAnnualNet?: float|int, secondaryAnnualIncome?: float|int, annualRentPaid?: float|int, terminationBenefit?: float|int, pensionContribution?: float|int, nhfContribution?: float|int, nhisContribution?: float|int, lifeAssurancePremiumContribution?: float|int} $input
+     * @return array{data: array{grossAnnualIncome: float, result: TaxLanePayeResult}, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}
+     * @throws \InvalidArgumentException if `targetAnnualNet` is missing,
+     *     non-numeric, or negative -- caught client-side, before any network
+     *     call (same posture calculateMany()'s assertBatchable() already
+     *     takes for a programmer error this SDK can validate locally).
+     * @throws TaxLaneApiException|TaxLaneConnectionException from whichever
+     *     underlying calculatePaye() call fails -- a solve in progress does
+     *     not swallow a real error.
+     */
+    public static function solveGrossFromNetPaye(array $input, ?string $baseUrl = null): array
+    {
+        $targetAnnualNet = $input['targetAnnualNet'] ?? null;
+        if (!is_int($targetAnnualNet) && !is_float($targetAnnualNet)) {
+            throw new \InvalidArgumentException(
+                'TaxLane::solveGrossFromNetPaye() requires a numeric "targetAnnualNet".'
+            );
+        }
+        if ($targetAnnualNet < 0) {
+            throw new \InvalidArgumentException(
+                'TaxLane::solveGrossFromNetPaye() requires a non-negative "targetAnnualNet".'
+            );
+        }
+
+        $reliefInputs = $input;
+        unset($reliefInputs['targetAnnualNet']);
+
+        if ($targetAnnualNet === 0 || $targetAnnualNet === 0.0) {
+            return self::solvedGrossFromNetResponse(0.0, $reliefInputs, $baseUrl);
+        }
+
+        if (self::netIncomeAtPaye((float) self::MIN_WAGE_ANNUAL_THRESHOLD, $reliefInputs, $baseUrl) >= $targetAnnualNet) {
+            $gross = self::bisectGrossFromNet(
+                0.0,
+                (float) self::MIN_WAGE_ANNUAL_THRESHOLD,
+                (float) $targetAnnualNet,
+                $reliefInputs,
+                $baseUrl
+            );
+        } else {
+            $hi = (float) $targetAnnualNet;
+            while (self::netIncomeAtPaye($hi, $reliefInputs, $baseUrl) < $targetAnnualNet) {
+                if ($hi >= self::GROSS_SEARCH_CEILING) {
+                    // web/src/lib/tax/paye.ts's solveGrossFromNet() returns
+                    // Infinity here (an in-process JS evaluation tolerates
+                    // it fine); every evaluation here is a real network call
+                    // instead, and Infinity isn't valid JSON -- clamp to the
+                    // ceiling rather than letting json_encode() throw on the
+                    // next calculatePaye() call. Unreachable for any
+                    // realistic target: it requires PAYE on a
+                    // ₦1-trillion/yr gross to still net less than the
+                    // target.
+                    $hi = (float) self::GROSS_SEARCH_CEILING;
+                    break;
+                }
+                $hi = min($hi * 2, self::GROSS_SEARCH_CEILING);
+            }
+            $gross = self::bisectGrossFromNet(0.0, $hi, (float) $targetAnnualNet, $reliefInputs, $baseUrl);
+        }
+
+        return self::solvedGrossFromNetResponse($gross, $reliefInputs, $baseUrl);
+    }
+
+    // Ported from web/src/lib/tax/paye.ts's identically-named/-valued
+    // constants -- see solveGrossFromNetPaye()'s own docblock.
+    private const MIN_WAGE_ANNUAL_THRESHOLD = 840_000;
+    private const GROSS_SEARCH_CEILING = 1_000_000_000_000;
+    private const BISECTION_MAX_ITERATIONS = 60;
+    private const BISECTION_TOLERANCE = 1;
+
+    /**
+     * One bisection step's net-income reading -- a real self::calculatePaye()
+     * call, never a hand-derived formula (see solveGrossFromNetPaye()'s own
+     * docblock).
+     *
+     * @param array<string, mixed> $reliefInputs
+     */
+    private static function netIncomeAtPaye(float $gross, array $reliefInputs, ?string $baseUrl): float
+    {
+        $response = self::calculatePaye(['grossAnnualIncome' => $gross] + $reliefInputs, $baseUrl);
+        return $gross - (float) $response['data']['annualTax'];
+    }
+
+    /**
+     * Assumes netIncomeAtPaye() is non-decreasing across [$lo, $hi] (true
+     * within a single branch either side of the minimum-wage cliff -- see
+     * solveGrossFromNetPaye()'s own docblock) and converges toward the
+     * smallest gross whose net meets $targetAnnualNet.
+     *
+     * @param array<string, mixed> $reliefInputs
+     */
+    private static function bisectGrossFromNet(
+        float $lo,
+        float $hi,
+        float $targetAnnualNet,
+        array $reliefInputs,
+        ?string $baseUrl
+    ): float {
+        for ($i = 0; $i < self::BISECTION_MAX_ITERATIONS && $hi - $lo >= self::BISECTION_TOLERANCE; $i++) {
+            $mid = ($lo + $hi) / 2;
+            if (self::netIncomeAtPaye($mid, $reliefInputs, $baseUrl) < $targetAnnualNet) {
+                $lo = $mid;
+            } else {
+                $hi = $mid;
+            }
+        }
+        return $lo;
+    }
+
+    /**
+     * Builds the final `{grossAnnualIncome, result}` pair (and envelope)
+     * from a solved gross, via one last self::calculatePaye() call -- so
+     * `result` is always exactly what calling calculatePaye() on the solved
+     * gross would itself return, never re-derived from an earlier
+     * bisection step's reading.
+     *
+     * @param array<string, mixed> $reliefInputs
+     * @return array{data: array{grossAnnualIncome: float, result: array<string, mixed>}, rateLimit: array{limit: int, remaining: int, reset: int}, requestId: ?string}
+     */
+    private static function solvedGrossFromNetResponse(float $gross, array $reliefInputs, ?string $baseUrl): array
+    {
+        $response = self::calculatePaye(['grossAnnualIncome' => $gross] + $reliefInputs, $baseUrl);
+        return [
+            'data' => ['grossAnnualIncome' => $gross, 'result' => $response['data']],
+            'rateLimit' => $response['rateLimit'],
+            'requestId' => $response['requestId'],
+        ];
+    }
+
+    /**
      * Calculates PAYE for any number of employees -- `results[i]` is
      * exactly what calculatePaye() would return for `employees[i]`, in the
      * same order, regardless of how many requests it took server-side. An

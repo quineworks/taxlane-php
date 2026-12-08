@@ -140,6 +140,7 @@ TaxLane::setBaseUrl(null); // back to TAXLANE_BASE_URL / production default
 | Method | Calculates |
 |---|---|
 | [`calculatePaye`](#calculatepaye) | PAYE on an employee's gross annual income |
+| [`solveGrossFromNetPaye`](#solvegrossfromnetpaye) | The gross annual income that nets a target take-home after PAYE |
 | [`calculatePayrollBatch`](#calculatepayrollbatch) | PAYE for up to 1,000 employees in one call |
 | [`calculateVat`](#calculatevat) | VAT on an amount, inclusive or exclusive |
 | [`calculatePresumptive`](#calculatepresumptive) | Presumptive tax on turnover |
@@ -174,6 +175,31 @@ TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000, 'annualRentPaid' => 1_
 ```
 
 Only `grossAnnualIncome` is required — every other field defaults to `0`.
+
+### `solveGrossFromNetPaye`
+
+**Know the take-home figure, not the gross?** `solveGrossFromNetPaye()`
+finds the `grossAnnualIncome` that nets exactly your target after PAYE,
+by bisecting against `calculatePaye()` itself:
+
+```php
+use TaxLane\TaxLane;
+
+TaxLane::solveGrossFromNetPaye(['targetAnnualNet' => 5_000_000])['data'];
+// ['grossAnnualIncome' => 6027344.0, 'result' => [...same shape calculatePaye() returns...]]
+```
+
+Takes every field `calculatePaye()` accepts except `grossAnnualIncome`
+(the value being solved for), plus the required `targetAnnualNet`.
+`secondaryAnnualIncome`, if set, is held fixed and added on top of the
+solved primary gross at every trial. A missing, non-numeric, or negative
+`targetAnnualNet` throws `\InvalidArgumentException` before any network
+call.
+
+Each call makes several real requests to arrive at an answer (a
+sequential bisection search, typically a few dozen round-trips) — fine
+for a one-off lookup, but don't call this in a loop over many employees
+at once; see [Rate limits](#rate-limits).
 
 ### `calculatePayrollBatch`
 
@@ -436,7 +462,9 @@ call's `rateLimit` key. On a `429`, `TaxLaneApiException::
 getRetryAfter()` additionally returns the number of seconds to wait
 before retrying, parsed from the `Retry-After` header — see the
 `TaxLaneRateLimitException` example in [Errors](#errors) above for the
-recommended way to catch it.
+recommended way to catch it. [`solveGrossFromNetPaye`](#solvegrossfromnetpaye)
+makes several requests per call (a bisection search), not one — avoid
+calling it in a tight loop over many employees at once.
 
 ## Request ID
 

@@ -1264,4 +1264,197 @@ final class TaxLaneTest extends TestCase
         $this->assertSame(['net' => 100, 'vat' => 7, 'gross' => 107], $response['data']);
         $this->assertNull(CurlStub::request());
     }
+
+    /**
+     * A deterministic, strictly-increasing-above-the-cliff fake tax
+     * function for solveGrossFromNetPaye() tests below -- not a port of
+     * the real PAYE bands (that's calculatePaye()'s own forward
+     * correctness, already covered above and by this SDK's live
+     * evidence), just a stand-in realistic enough to exercise this
+     * method's own bisection logic: zero tax at or below the minimum-wage
+     * cliff (net == gross there, same as the real API), a flat 10% rate
+     * on taxable income above it, and an `annualRentPaid`-driven relief
+     * (capped) so the reliefs-honored test case below has something real
+     * to assert on. `grossAnnualIncome` and `secondaryAnnualIncome`
+     * combine into one taxable income, matching calculatePaye()'s own
+     * `income = grossAnnualIncome + secondaryAnnualIncome` treatment.
+     *
+     * @param array<string, mixed> $body
+     * @return array<string, mixed>
+     */
+    private static function fakeNetToGrossTax(array $body): array
+    {
+        $income = max(0.0, (float) ($body['grossAnnualIncome'] ?? 0))
+            + max(0.0, (float) ($body['secondaryAnnualIncome'] ?? 0));
+
+        if ($income <= 840_000.0) {
+            return ['annualTax' => 0];
+        }
+
+        $rentRelief = min(max(0.0, (float) ($body['annualRentPaid'] ?? 0)) * 0.2, 500_000.0);
+        $taxable = max(0.0, $income - $rentRelief);
+
+        return ['annualTax' => $taxable * 0.1, 'taxableIncome' => $taxable];
+    }
+
+    public function testSolveGrossFromNetPayeBelowTheMinimumWageCliffSolvesGrossEqualToTheTargetExactly(): void
+    {
+        CurlStub::respondComputed(self::fakeNetToGrossTax(...));
+
+        $response = TaxLane::solveGrossFromNetPaye(['targetAnnualNet' => 500_000]);
+
+        $this->assertEqualsWithDelta(500_000, $response['data']['grossAnnualIncome'], 1.0);
+        $this->assertSame(['annualTax' => 0], $response['data']['result']);
+    }
+
+    public function testSolveGrossFromNetPayeAboveTheCliffSolvesAGrossThatNetsWithinToleranceOfTheTarget(): void
+    {
+        CurlStub::respondComputed(self::fakeNetToGrossTax(...));
+
+        $response = TaxLane::solveGrossFromNetPaye(['targetAnnualNet' => 5_000_000]);
+
+        $gross = $response['data']['grossAnnualIncome'];
+        $net = $gross - $response['data']['result']['annualTax'];
+        $this->assertEqualsWithDelta(5_000_000, $net, 1.0);
+        // `result` is exactly what a direct calculatePaye() call on the
+        // solved gross would itself return -- not re-derived from an
+        // earlier bisection step's reading.
+        $this->assertSame(self::fakeNetToGrossTax(['grossAnnualIncome' => $gross]), $response['data']['result']);
+    }
+
+    public function testSolveGrossFromNetPayeHonorsReliefsAtEveryTrialLoweringTheSolvedGross(): void
+    {
+        CurlStub::respondComputed(self::fakeNetToGrossTax(...));
+        $withoutRelief = TaxLane::solveGrossFromNetPaye(['targetAnnualNet' => 5_000_000]);
+
+        CurlStub::reset();
+        CurlStub::respondComputed(self::fakeNetToGrossTax(...));
+        $withRelief = TaxLane::solveGrossFromNetPaye([
+            'targetAnnualNet' => 5_000_000,
+            'annualRentPaid' => 1_000_000,
+        ]);
+
+        // More relief lowers tax at any given gross, so less gross is
+        // needed to net the same target -- every trial request carries
+        // the relief field unchanged (asserted via the computed fake
+        // tax's own consistency), not just the final one.
+        $this->assertLessThan(
+            $withoutRelief['data']['grossAnnualIncome'],
+            $withRelief['data']['grossAnnualIncome']
+        );
+        foreach (CurlStub::requests() as $request) {
+            $this->assertSame(1_000_000, json_decode($request['body'], true)['annualRentPaid']);
+        }
+    }
+
+    public function testSolveGrossFromNetPayeHoldsSecondaryAnnualIncomeFixedAndAddsItToTheSolvedPrimaryGross(): void
+    {
+        CurlStub::respondComputed(self::fakeNetToGrossTax(...));
+        $withoutSecondary = TaxLane::solveGrossFromNetPaye(['targetAnnualNet' => 5_000_000]);
+
+        CurlStub::reset();
+        CurlStub::respondComputed(self::fakeNetToGrossTax(...));
+        $withSecondary = TaxLane::solveGrossFromNetPaye([
+            'targetAnnualNet' => 5_000_000,
+            'secondaryAnnualIncome' => 2_000_000,
+        ]);
+
+        // Tax is computed on the combined income, but the target net is
+        // just the solved primary gross minus that tax -- so adding a
+        // fixed secondary income requires *more* primary gross to net
+        // the same target, not less.
+        $this->assertGreaterThan(
+            $withoutSecondary['data']['grossAnnualIncome'],
+            $withSecondary['data']['grossAnnualIncome']
+        );
+        foreach (CurlStub::requests() as $request) {
+            $this->assertSame(2_000_000, json_decode($request['body'], true)['secondaryAnnualIncome']);
+        }
+    }
+
+    public function testSolveGrossFromNetPayeWithATargetOfZeroSolvesGrossZeroWithAtMostOneNetworkCall(): void
+    {
+        CurlStub::respondComputed(self::fakeNetToGrossTax(...));
+
+        $response = TaxLane::solveGrossFromNetPaye(['targetAnnualNet' => 0]);
+
+        $this->assertSame(0.0, $response['data']['grossAnnualIncome']);
+        $this->assertLessThanOrEqual(1, count(CurlStub::requests()));
+    }
+
+    /**
+     * @return array<string, array{0: mixed}>
+     */
+    public static function invalidTargetAnnualNets(): array
+    {
+        return [
+            'missing' => [null],
+            'negative' => [-1],
+            'non-numeric string' => ['5000000'],
+            'bool' => [true],
+            'array' => [[5_000_000]],
+        ];
+    }
+
+    /** @dataProvider invalidTargetAnnualNets */
+    public function testSolveGrossFromNetPayeWithAnInvalidTargetAnnualNetThrowsInvalidArgumentWithNoNetworkCall(
+        mixed $invalidTarget
+    ): void {
+        $input = $invalidTarget === null ? [] : ['targetAnnualNet' => $invalidTarget];
+
+        try {
+            TaxLane::solveGrossFromNetPaye($input);
+            $this->fail('Expected \InvalidArgumentException to be thrown.');
+        } catch (\InvalidArgumentException $exception) {
+            $this->assertStringContainsString('targetAnnualNet', $exception->getMessage());
+        }
+
+        $this->assertSame([], CurlStub::requests());
+    }
+
+    public function testSolveGrossFromNetPayeAnApiExceptionMidBisectionPropagatesUnmodified(): void
+    {
+        // The first call (netIncomeAt the minimum-wage cliff) succeeds and
+        // is low enough to route into the above-the-cliff branch; the
+        // second call (the first real trial in that branch) throws.
+        CurlStub::respond(200, json_encode(['annualTax' => 0]));
+        CurlStub::respond(400, json_encode(['error' => 'boom']));
+
+        try {
+            TaxLane::solveGrossFromNetPaye(['targetAnnualNet' => 5_000_000]);
+            $this->fail('Expected TaxLaneApiException to be thrown.');
+        } catch (TaxLaneApiException $exception) {
+            $this->assertSame('boom', $exception->getMessage());
+        }
+
+        $this->assertCount(2, CurlStub::requests());
+    }
+
+    public function testSolveGrossFromNetPayeInFakeModeTreatsTheCannedAnnualTaxAsAConstantAndStillConverges(): void
+    {
+        TaxLane::fake(['calculatePaye' => ['annualTax' => 500_000]]);
+
+        $response = TaxLane::solveGrossFromNetPaye(['targetAnnualNet' => 5_000_000]);
+
+        // netIncomeAt(gross) = gross - 500_000 is still strictly
+        // increasing, so the bisection still converges deterministically
+        // -- just not to a value reflecting real progressive-band tax
+        // behavior (see this method's own docblock).
+        $this->assertEqualsWithDelta(5_500_000, $response['data']['grossAnnualIncome'], 1.0);
+        $this->assertSame([], CurlStub::requests());
+        $this->assertNotEmpty(TaxLane::recorded());
+        foreach (TaxLane::recorded() as $call) {
+            $this->assertSame('calculatePaye', $call['method']);
+        }
+    }
+
+    public function testSolveGrossFromNetPayeReturnedEnvelopeReflectsTheFinalCallsRateLimitAndRequestId(): void
+    {
+        CurlStub::respond(200, json_encode(['annualTax' => 0]), ['apigw-requestid' => 'final-request-id']);
+
+        $response = TaxLane::solveGrossFromNetPaye(['targetAnnualNet' => 500_000]);
+
+        $this->assertSame('final-request-id', $response['requestId']);
+        $this->assertSame(['limit' => 50, 'remaining' => 49, 'reset' => 1757750400], $response['rateLimit']);
+    }
 }

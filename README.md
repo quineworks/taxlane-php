@@ -595,7 +595,8 @@ public mirror, kept in sync by that repo's `sdk-php-publish` CI workflow on
 every tagged release, so that Packagist (which needs anonymous access to a
 public VCS repo, and can't index a subdirectory of a larger repo) has
 something to actually publish. Don't edit this copy directly — the next
-sync will overwrite it.
+sync will overwrite it. See [`CHANGELOG.md`](CHANGELOG.md) for
+release-by-release history.
 
 ## License
 

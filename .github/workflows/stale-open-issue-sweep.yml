@@ -59,10 +59,11 @@
 # cto-triage step below (same shape merged-issue-sweep.yml's `failed_b64`
 # step uses).
 #
-# Cadence: every 30 minutes -- half the 2h idle bar, leaving 3-4 retry
+# Cadence: every 60 minutes (widened from 30min, platform#5041, CEO
+# cost-reduction directive) -- half the 2h idle bar, leaving 2 retry
 # ticks of margin before an issue could ever look idle for materially
-# longer than 2h due to sweep cadence alone, while staying well inside
-# merged-issue-sweep.yml's own 20-minute precedent for a similarly
+# longer than 2h due to sweep cadence alone. Still comfortably looser
+# than merged-issue-sweep.yml's own 30-minute cadence for a similarly
 # low-volume, non-urgent, cost-conscious sweep.
 #
 # Needs the cross-repo `github_token` PAT (not the plain per-run
@@ -74,7 +75,7 @@ name: stale-open-issue-sweep
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 permissions:

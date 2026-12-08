@@ -94,11 +94,16 @@
 # retriggers checks like `closing-keyword-check` moves that timestamp even
 # though the SHA doesn't change, so it's now treated as activity after the
 # verdict too.
+#
+# platform#5041 (CEO cost-reduction directive): widened from */15 to */20
+# -- still doesn't widen past STUCK_REVIEW_THRESHOLD_SECONDS (20min) above,
+# the tightest real-time requirement this sweep has, so a stuck-review PR
+# is still always caught within one cycle of crossing that threshold.
 name: orphaned-pr-sweep
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/20 * * * *"
   workflow_dispatch:
     inputs:
       stuck_review_threshold_seconds:

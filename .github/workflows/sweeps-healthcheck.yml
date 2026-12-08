@@ -1,0 +1,97 @@
+# platform#5114: merged-issue-sweep.yml (#4907) and stale-open-issue-sweep.yml
+# (#4963) are both schedule-triggered sweeps with no event-driven trigger to
+# fall back on, so they're exposed to the exact same GitHub cron-delivery
+# flakiness orphaned-pr-sweep-healthcheck.yml (#4058) already backstops for
+# orphaned-pr-sweep.yml. Rather than ship two near-identical healthcheck
+# files, this is one shared workflow checking both targets, same shape as
+# orphaned-pr-sweep-healthcheck.yml: in-flight guard, `created_at` fallback
+# when a workflow has never completed a run yet (#4423 -- a schedule that
+# never fires once in a brand-new repo has no completed run to measure
+# staleness from), `workflow_dispatch` re-trigger as the recovery action,
+# and a `concurrency` group keyed on repo so repeated firings don't pile up
+# duplicate dispatches.
+#
+# Each target is checked and (if stale) re-dispatched independently -- one
+# being healthy must never skip the other's check -- via a bash function
+# called once per target rather than duplicating the check/recovery logic
+# twice in separate steps.
+#
+# Staleness thresholds match each target's own cadence, same ratio
+# orphaned-pr-sweep-healthcheck.yml uses against orphaned-pr-sweep.yml's
+# 30-minute cadence:
+#   - merged-issue-sweep.yml: `*/30 * * * *` -> 30-minute threshold.
+#   - stale-open-issue-sweep.yml: `0 * * * *` -> 60-minute threshold.
+#
+# This workflow's own `10,40 * * * *` schedule is offset from both targets'
+# schedules (`*/30`, `0 * * * *`) and from orphaned-pr-sweep-healthcheck.yml's
+# `5,35 * * * *` so none of them poll in the same minute.
+#
+# Propagates to every product repo via sync-governance-workflows.yml +
+# bootstrap-product-repo.sh the same way orphaned-pr-sweep-healthcheck.yml
+# does -- not on that script's DENYLIST, so no separate edit needed there.
+name: sweeps-healthcheck
+
+on:
+  schedule:
+    - cron: "10,40 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: sweeps-healthcheck-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  healthcheck:
+    runs-on: ondemand-x86_64
+    steps:
+      - name: Re-dispatch merged-issue-sweep / stale-open-issue-sweep if either's gone quiet
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          NOW=$(date -u +%s)
+
+          check_and_redispatch() {
+            local workflow="$1"
+            local threshold_seconds="$2"
+
+            local in_flight
+            in_flight=$(gh api "repos/${REPO}/actions/workflows/${workflow}/runs?per_page=10" \
+              --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+            if [[ "${in_flight:-0}" -gt 0 ]]; then
+              echo "${workflow} already has a run queued/in progress -- nothing to do." >&2
+              return 0
+            fi
+
+            local last_completed
+            last_completed=$(gh api "repos/${REPO}/actions/workflows/${workflow}/runs?status=completed&per_page=1" \
+              --jq '.workflow_runs[0].created_at')
+            if [[ -z "$last_completed" || "$last_completed" == "null" ]]; then
+              # platform#4423: no completed run ever recorded is not "too
+              # early to tell" -- fall back to when the workflow file itself
+              # became active as the staleness baseline.
+              last_completed=$(gh api "repos/${REPO}/actions/workflows/${workflow}" --jq '.created_at')
+              if [[ -z "$last_completed" || "$last_completed" == "null" ]]; then
+                echo "${workflow} metadata unavailable -- skipping." >&2
+                return 0
+              fi
+            fi
+
+            local last_epoch age
+            last_epoch=$(date -u -d "$last_completed" +%s)
+            age=$((NOW - last_epoch))
+            if (( age < threshold_seconds )); then
+              echo "${workflow} last completed ${age}s ago -- within threshold." >&2
+              return 0
+            fi
+
+            echo "${workflow} hasn't completed a run in ${age}s (> ${threshold_seconds}s threshold) -- its schedule trigger likely silently stopped firing (platform#5114). Re-dispatching directly." >&2
+            gh workflow run "${workflow}" --repo "$REPO" --ref main
+          }
+
+          check_and_redispatch "merged-issue-sweep.yml" $((30 * 60))
+          check_and_redispatch "stale-open-issue-sweep.yml" $((60 * 60))

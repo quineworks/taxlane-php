@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Candidate A — inline &quot;Jump to&quot; row</title>
+<link rel="stylesheet" href="_shared.css">
+<style>
+.jumpto { font-size: 14px; color: #59636e; margin: 0 0 24px; }
+.jumpto a { white-space: nowrap; }
+.jumpto .sep { margin: 0 6px; color: #d8dee4; }
+</style>
+</head>
+<body>
+<article class="markdown-body">
+  <div class="preview-note">Preview only — approximates GitHub's markdown rendering for layout review. Full body abbreviated below with ellipsis notes; see the PR description for the actual README.md diff.</div>
+
+  <h1>quineworks/taxlane</h1>
+  <div class="badges">
+    <span class="badge" style="background:#007ec6">packagist v1.4.0</span>
+    <span class="badge" style="background:#4c1">downloads 12k</span>
+    <span class="badge" style="background:#007ec6">php ^8.0</span>
+    <span class="badge" style="background:#9f9f9f">license MIT</span>
+  </div>
+  <p>Nigeria PAYE, VAT, WHT, CIT, CGT &amp; 9 more tax calculators, as static PHP
+  method calls — no API key, no Guzzle, no account.</p>
+  <pre><code>use TaxLane\TaxLane;
+
+TaxLane::calculatePaye(['grossAnnualIncome' => 6_000_000])['data'];
+// ['taxableIncome' => 6000000, 'payeTax' => 870000, 'monthlyTax' => 72500, ...]</code></pre>
+
+  <ul>
+    <li><strong>Zero Composer dependencies</strong> — only the <code>ext-curl</code> PHP extension.</li>
+    <li><strong>A single static facade</strong>, <code>TaxLane\TaxLane</code> — one <code>camelCase</code> method per endpoint.</li>
+    <li><strong>No API key, no account, no rate-limit tiers to configure.</strong></li>
+  </ul>
+  <div class="ellipsis-note">⋯ Typed constants paragraph + example, unchanged, continue exactly as today ⋯</div>
+
+  <p class="jumpto">
+    <strong>Jump to:</strong>
+    <a href="#install">Install</a><span class="sep">·</span>
+    <a href="#quickstart">Quickstart</a><span class="sep">·</span>
+    <a href="#endpoints">Endpoints</a><span class="sep">·</span>
+    <a href="#response-shape">Response shape</a><span class="sep">·</span>
+    <a href="#errors">Errors</a><span class="sep">·</span>
+    <a href="#timeouts">Timeouts</a><span class="sep">·</span>
+    <a href="#user-agent">User-Agent</a><span class="sep">·</span>
+    <a href="#rate-limits">Rate limits</a><span class="sep">·</span>
+    <a href="#limits">Limits</a><span class="sep">·</span>
+    <a href="#testing">Testing</a><span class="sep">·</span>
+    <a href="#distribution">Distribution</a><span class="sep">·</span>
+    <a href="#license">License</a>
+  </p>
+
+  <h2 id="install">Install</h2>
+  <pre><code>composer require quineworks/taxlane</code></pre>
+
+  <h2 id="quickstart">Quickstart</h2>
+  <div class="ellipsis-note">⋯ Quickstart body, unchanged, continues exactly as today ⋯</div>
+
+  <h2 id="endpoints">Endpoints</h2>
+  <table>
+    <thead><tr><th>Method</th><th>Calculates</th></tr></thead>
+    <tbody>
+      <tr><td><a href="#calculatepaye"><code>calculatePaye</code></a></td><td>PAYE on an employee's gross annual income</td></tr>
+      <tr><td colspan="2" class="ellipsis-note">⋯ 13 more rows, unchanged ⋯</td></tr>
+    </tbody>
+  </table>
+  <div class="ellipsis-note">⋯ 14 endpoint sections, unchanged, continue exactly as today ⋯</div>
+
+  <h2 id="response-shape">Response shape</h2>
+  <p>Every method returns <code>['data' => ..., 'rateLimit' => ...]</code>, a plain associative array.</p>
+  <h2 id="errors">Errors</h2>
+  <p>Throws <code>TaxLane\TaxLaneApiException</code> on a non-200 response.</p>
+  <h2 id="timeouts">Timeouts</h2>
+  <p>Every request has a 5-second connect timeout and a 30-second total timeout, hardcoded.</p>
+  <h2 id="user-agent">User-Agent</h2>
+  <p>Every request sends a fixed <code>User-Agent</code> header — not configurable.</p>
+  <h2 id="rate-limits">Rate limits</h2>
+  <p>Parsed from <code>X-RateLimit-*</code> headers on every response.</p>
+  <h2 id="limits">Limits</h2>
+  <p>No API key, no daily cap — 50 req/s shared Gateway ceiling, auto-retried once on a 429.</p>
+  <h2 id="testing">Testing</h2>
+  <p><code>TaxLane::fake()</code> lets your test suite exercise calling code with no network call.</p>
+  <h2 id="distribution">Distribution</h2>
+  <p>Published to Packagist as <code>quineworks/taxlane</code>.</p>
+  <h2 id="license">License</h2>
+  <p>MIT — see <code>LICENSE</code>.</p>
+</article>
+</body>
+</html>

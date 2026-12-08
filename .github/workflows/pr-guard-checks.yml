@@ -136,6 +136,16 @@ jobs:
               - ".github/workflows/leaked-comment-check.yml"
             leaked_comment_check:
               - "site/public/*.html"
+            locale_landing_drift_check_test:
+              - "scripts/locale-landing-drift-check.cjs"
+              - "scripts/test-locale-landing-drift-check.cjs"
+            locale_landing_drift_check:
+              - "scripts/locale-landing-drift-check.cjs"
+              - "site/public/index.html"
+              - "site/public/pcm/index.html"
+              - "site/public/ha/index.html"
+              - "site/public/yo/index.html"
+              - "site/public/ig/index.html"
             merged_issue_sweep_test:
               - "scripts/merged-issue-sweep.cjs"
               - "scripts/test-merged-issue-sweep.cjs"
@@ -233,6 +243,30 @@ jobs:
           contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
           steps.filter.outputs.calc_homepage_drift_check_test == 'true'
         run: node scripts/test-calc-homepage-drift-check.cjs
+
+      # --- locale-landing-drift-check (platform#5077).
+      # Platform-only (the four site/public/<locale>/index.html pages only
+      # exist in quineworks/platform) -- gated on github.repository as well
+      # as the path filter, same defense-in-depth as the drift-check-test
+      # steps above. ---
+      - name: Run locale-landing-drift-check.cjs fixture tests
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.locale_landing_drift_check_test == 'true'
+        run: node scripts/test-locale-landing-drift-check.cjs
+
+      # Fails the PR if any committed site/public/<locale>/index.html has
+      # drifted from what regenerating it off site/public/index.html +
+      # MARKETING_STRINGS would produce (platform#5077).
+      - name: Check the four locale landing pages are in sync with index.html
+        if: |
+          (success() || failure()) &&
+          github.repository == 'quineworks/platform' &&
+          contains(fromJSON('["opened","reopened","synchronize","edited","ready_for_review"]'), github.event.action) &&
+          steps.filter.outputs.locale_landing_drift_check == 'true'
+        run: node scripts/locale-landing-drift-check.cjs
 
       # --- from closing-keyword-check.yml (#522) ---
       - name: Check for a closing keyword or an explicit non-closing marker

@@ -39,6 +39,15 @@
 # not on that script's DENYLIST) — it only ever checks the repo it runs
 # in.
 #
+# platform#5041 (CEO cost-reduction directive): the schedule entries below
+# widened from 15-minute spacing (5,20,35,50) to 30-minute spacing (5,35)
+# -- these cron ticks are explicitly the lowest-priority path into this
+# workflow per the "lower urgency" note above (most runs come from the
+# issues:/pull_request: event triggers, now moved to pr-guard-checks.yml's
+# own copy of this step per #5048), and STALE_THRESHOLD_SECONDS (30min)
+# below still gets at least one cron tick within every stale window even
+# in a quiet stretch with zero issue/PR activity at all.
+#
 # platform#4423: the "no completed run found yet -- skipping" branch below
 # was itself a blind spot in a brand-new repo. `quineworks/tethra#22` sat
 # stranded for ~2h51m because orphaned-pr-sweep.yml's schedule trigger
@@ -69,7 +78,7 @@ name: orphaned-pr-sweep-healthcheck
 
 on:
   schedule:
-    - cron: "5,20,35,50 * * * *"
+    - cron: "5,35 * * * *"
   workflow_dispatch: {}
 
 permissions:

@@ -1,0 +1,89 @@
+# Post-merge safety net for #522, companion to `closing-keyword-check.yml`.
+# That check catches the common case before merge; this one catches
+# whatever slips through anyway (a squash-merge that drops the keyword
+# parsing, a renamed default branch, an edited-after-merge body, or simply
+# a PR that predates the preventive check).
+#
+# This file now only carries the `issues: closed` self-heal: if the closed
+# issue carries `needs-close-check`, remove it (mirrors `label-enforcer.yml`'s
+# own marker removal when an `agent-<role>` label lands). Runs in whichever
+# repo the issue actually lives in (this workflow is synced to every product
+# repo), so a cross-repo flag self-heals correctly without this job needing
+# to do anything cross-repo itself.
+#
+# The `pull_request: closed` half (the scan+flag step that sets
+# `needs-close-check` in the first place) moved to
+# `.github/workflows/pr-guard-checks.yml` (platform#5048, the pull_request-
+# event guard-check consolidation); a follow-up sub-issue absorbs this
+# `issues`-event half into its own mega-workflow the same way.
+#
+# #2195: `gh issue view` here 503'd bare, one-shot, with no retry — same
+# failure class reviewer.md's review-verdict status POST hit and was
+# hardened against in #2191/PR#2192 (bounded retry w/ backoff on transient
+# GitHub API 5xx).
+name: issue-close-enforcer
+
+# platform#5048: the `pull_request`-gated half of this workflow (the
+# needs-close-check scan/flag on merge) moved to
+# `.github/workflows/pr-guard-checks.yml` as part of the pull_request-event
+# guard-check consolidation. This file now only handles the `issues`-event
+# self-heal; a follow-up sub-issue absorbs it into an issues-event mega-
+# workflow the same way.
+on:
+  issues:
+    types: [closed]
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: issue-close-enforcer-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  enforce:
+    runs-on: ondemand-x86_64
+    steps:
+      - name: Self-heal — remove stale marker when the issue closes
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          retry() {
+            for attempt in 1 2 3 4 5; do
+              "$@" && return 0
+              sleep $((attempt * 3))
+            done
+            return 1
+          }
+
+          view_issue() {
+            gh issue view "$ISSUE_NUMBER" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")' \
+              > /tmp/issue-close-enforcer-labels.txt 2> /tmp/issue-close-enforcer-view.err
+          }
+
+          if ! retry view_issue; then
+            # A closed issue that's since been deleted resolves to a permanent
+            # GraphQL "could not resolve"/REST 410, not the transient 5xx this
+            # retry wrapper targets — there's no marker left to remove on a
+            # deleted issue, so treat it as nothing-to-do rather than failing.
+            if grep -qi 'could not resolve to an issue or pull request\|this issue was deleted' /tmp/issue-close-enforcer-view.err; then
+              echo "Issue #${ISSUE_NUMBER} no longer resolvable (deleted) — nothing to self-heal." >&2
+              exit 0
+            fi
+            echo "::error::gh issue view failed after 5 attempts (transient GitHub API 5xx) — #2195" >&2
+            cat /tmp/issue-close-enforcer-view.err >&2
+            exit 1
+          fi
+          LABELS=$(cat /tmp/issue-close-enforcer-labels.txt)
+          if echo ",${LABELS}," | grep -q ',needs-close-check,'; then
+            if ! retry gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label needs-close-check; then
+              echo "::error::gh issue edit --remove-label failed after 5 attempts (transient GitHub API 5xx) — #2195" >&2
+              exit 1
+            fi
+          fi
